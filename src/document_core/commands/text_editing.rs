@@ -2413,8 +2413,11 @@ impl DocumentCore {
 
     // ─── Phase 2 Native: 커서/히트 테스트 API ────────────────────
 
-    /// 문단이 포함된 글로벌 페이지 번호 목록을 반환한다.
-    pub(crate) fn find_pages_for_paragraph(
+    /// 문단이 포함된 글로벌 페이지 번호 목록을 반환한다 (0-based).
+    ///
+    /// 커서/검색 계가 내부에서 쓰던 조회를 언어 바인딩(문단→쪽 API)에서도 쓸 수
+    /// 있도록 공개한다 — 조판 결과(`PaginationResult`)를 읽기만 하며 상태 변경 없음.
+    pub fn find_pages_for_paragraph(
         &self,
         section_idx: usize,
         para_idx: usize,
@@ -2479,6 +2482,117 @@ impl DocumentCore {
                             // 표 호스트 문단의 페이지에서 렌더링됨
                             if let Ok(table_pages) =
                                 self.find_pages_for_paragraph(section_idx, wp.table_para_index)
+                            {
+                                return Ok(table_pages);
+                            }
+                        }
+                    }
+                }
+                return if result.is_empty() {
+                    Err(HwpError::RenderError(format!(
+                        "문단 (sec={}, para={})이 페이지에 없습니다",
+                        section_idx, para_idx
+                    )))
+                } else {
+                    Ok(result)
+                };
+            }
+            global_offset += pr.pages.len() as u32;
+        }
+        Err(HwpError::RenderError(format!(
+            "구역 인덱스 {} 범위 초과",
+            section_idx
+        )))
+    }
+
+    /// 문단이 **실제 내용을 그린** 글로벌 페이지 번호 목록을 반환한다 (0-based).
+    ///
+    /// `find_pages_for_paragraph` 와 같되 **내용 없는 자리 항목을 거른다** — 조판이
+    /// 쪽 경계에서 문단을 다음 쪽으로 넘길 때 앞 쪽에 0줄짜리
+    /// `PartialParagraph`(start_line == end_line) / 0행짜리 `PartialTable` 이 남을 수
+    /// 있는데, 그 쪽에는 이 문단의 글자가 하나도 없다. 문단→쪽 조회(언어 바인딩
+    /// `paragraph_pages`)가 그 자리를 시작 쪽으로 집으면 한 쪽 이른 값이 된다.
+    /// 커서/검색계는 기존 함수를 그대로 쓴다(자리 항목도 탐색 대상 — 동작 불변).
+    pub fn find_content_pages_for_paragraph(
+        &self,
+        section_idx: usize,
+        para_idx: usize,
+    ) -> Result<Vec<u32>, HwpError> {
+        if section_idx >= self.pagination.len() {
+            return Err(HwpError::RenderError(format!(
+                "구역 인덱스 {} 범위 초과 (총 {}개)",
+                section_idx,
+                self.pagination.len()
+            )));
+        }
+        let mut global_offset = 0u32;
+        for (sec_i, pr) in self.pagination.iter().enumerate() {
+            if sec_i == section_idx {
+                let mut result = Vec::new();
+                for (local_i, page) in pr.pages.iter().enumerate() {
+                    let global_page = global_offset + local_i as u32;
+                    for col in &page.column_contents {
+                        for item in &col.items {
+                            let pi = match item {
+                                crate::renderer::pagination::PageItem::FullParagraph {
+                                    para_index,
+                                } => Some(*para_index),
+                                crate::renderer::pagination::PageItem::PartialParagraph {
+                                    para_index,
+                                    start_line,
+                                    end_line,
+                                } => {
+                                    if end_line > start_line {
+                                        Some(*para_index)
+                                    } else {
+                                        None // 0줄 자리 항목 — 이 쪽엔 내용이 없다
+                                    }
+                                }
+                                crate::renderer::pagination::PageItem::Table {
+                                    para_index, ..
+                                } => Some(*para_index),
+                                crate::renderer::pagination::PageItem::PartialTable {
+                                    para_index,
+                                    start_row,
+                                    end_row,
+                                    ..
+                                } => {
+                                    if end_row > start_row {
+                                        Some(*para_index)
+                                    } else {
+                                        None // 0행 자리 항목
+                                    }
+                                }
+                                crate::renderer::pagination::PageItem::Shape {
+                                    para_index, ..
+                                } => Some(*para_index),
+                                crate::renderer::pagination::PageItem::EndnoteSeparator {
+                                    ..
+                                } => None,
+                            };
+                            if pi == Some(para_idx) {
+                                if result.last() != Some(&global_page) {
+                                    result.push(global_page);
+                                }
+                            }
+                        }
+                        // 어울림 문단도 페이지 탐색 대상에 포함
+                        for wp in &col.wrap_around_paras {
+                            if wp.para_index == para_idx || wp.table_para_index == para_idx {
+                                if result.last() != Some(&global_page) {
+                                    result.push(global_page);
+                                }
+                            }
+                        }
+                    }
+                }
+                // 전역 wrap_around_paras에서도 확인
+                if result.is_empty() {
+                    for wp in &pr.wrap_around_paras {
+                        if wp.para_index == para_idx {
+                            // 표 호스트 문단의 페이지에서 렌더링됨
+                            if let Ok(table_pages) = self
+                                .find_content_pages_for_paragraph(section_idx, wp.table_para_index)
                             {
                                 return Ok(table_pages);
                             }
