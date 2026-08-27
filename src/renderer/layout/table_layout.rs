@@ -1,7 +1,7 @@
 //! 표 레이아웃 (layout_table + 셀 높이/줄범위 계산)
 
 use super::super::composer::{compose_paragraph, ComposedLine, ComposedParagraph};
-use super::super::height_measurer::MeasuredTable;
+use super::super::height_measurer::{wrapper_cell_file_vpos_runs, MeasuredTable};
 use super::super::page_layout::LayoutRect;
 use super::super::render_tree::*;
 use super::super::style_resolver::{ResolvedBorderStyle, ResolvedStyleSet};
@@ -5154,6 +5154,12 @@ impl LayoutEngine {
             append_fragment_units(units, para_idx, other_extra_h);
             append_atomic_unit(units, para_idx, top_extra_h);
         };
+        // [B안 2026-08-27] 유닛→파일 LINE_SEG 대응표(units 와 평행). Some((문단, seg)) =
+        // 이 유닛이 그 seg 에서 시작. 파일 실배치 런 경계를 유닛 경계로 옮기는 데 쓴다.
+        // 합성 줄이 파일 seg 와 1:1 이 아닌 문단(TAC \n 병합, line_segs 없는 문단의
+        // 재분할 등)이 하나라도 있으면 대응이 어긋나므로 셀 전체를 보정 불가로 둔다.
+        let mut unit_seg_ids: Vec<Option<(usize, usize)>> = Vec::new();
+        let mut vpos_mappable = true;
         for (pi, p) in cell.paragraphs.iter().enumerate() {
             let is_block_rowbreak = matches!(
                 table.page_break,
@@ -5456,6 +5462,12 @@ impl LayoutEngine {
                             top_and_bottom_flow: false,
                             empty_spacer: false,
                         });
+                        // [B안] 중첩행 유닛: 문단 자체는 seg 로 시작하므로 첫 행만 대응.
+                        unit_seg_ids.push(if ri == 0 && !p.line_segs.is_empty() {
+                            Some((pi, 0))
+                        } else {
+                            None
+                        });
                         unit_cum += uh;
                     }
                     append_non_inline_units(
@@ -5465,6 +5477,10 @@ impl LayoutEngine {
                         para_top_and_bottom_h,
                         para_other_non_inline_h,
                     );
+                    // [B안] 클로저가 만든 필러/원자 유닛은 파일 seg 대응 없음 — 장부 길이 동기화.
+                    while unit_seg_ids.len() < units.len() {
+                        unit_seg_ids.push(None);
+                    }
                     continue;
                 } else if nested_tables.len() == 1 && nested_tables[0].row_count == 1 {
                     // [#2007] 1×1(단일 행) 중첩 표: per-중첩행 분해(row_count>=2)가 불가하나,
@@ -5533,6 +5549,10 @@ impl LayoutEngine {
                             para_top_and_bottom_h,
                             para_other_non_inline_h,
                         );
+                        // [B안] 클로저가 만든 필러/원자 유닛은 파일 seg 대응 없음 — 장부 길이 동기화.
+                        while unit_seg_ids.len() < units.len() {
+                            unit_seg_ids.push(None);
+                        }
                         continue;
                     }
                 }
@@ -5711,6 +5731,10 @@ impl LayoutEngine {
                         para_top_and_bottom_h,
                         para_other_non_inline_h,
                     );
+                    // [B안] 클로저가 만든 필러/원자 유닛은 파일 seg 대응 없음 — 장부 길이 동기화.
+                    while unit_seg_ids.len() < units.len() {
+                        unit_seg_ids.push(None);
+                    }
                     continue;
                 }
             }
@@ -5846,9 +5870,20 @@ impl LayoutEngine {
                     top_and_bottom_flow: para_top_and_bottom_flow_unit,
                     empty_spacer: is_empty_spacer_para,
                 });
+                // [B안] 원자 유닛: seg 보유 문단이면 그 첫 seg 로 시작.
+                unit_seg_ids.push(if p.line_segs.is_empty() {
+                    None
+                } else {
+                    Some((pi, 0))
+                });
                 unit_cum += para_h;
             } else {
                 // 일반 텍스트 문단 — 합성 줄마다 유닛 1개.
+                // [B안] 합성 줄과 파일 seg 가 1:1 일 때만 줄→seg 대응이 성립한다.
+                let lines_match_segs = line_count == p.line_segs.len();
+                if !lines_match_segs {
+                    vpos_mappable = false;
+                }
                 for (li, line) in comp.lines.iter().enumerate() {
                     let h = corrected_h(line, li);
                     let ls = hwpunit_to_px(line.line_spacing, self.dpi);
@@ -5931,6 +5966,8 @@ impl LayoutEngine {
                         top_and_bottom_flow: para_top_and_bottom_flow_unit,
                         empty_spacer: is_empty_spacer_para,
                     });
+                    // [B안] 줄 유닛 = 같은 인덱스의 파일 seg (1:1 일 때만).
+                    unit_seg_ids.push(if lines_match_segs { Some((pi, li)) } else { None });
                     unit_cum += lh;
                 }
             }
@@ -5941,6 +5978,76 @@ impl LayoutEngine {
                 para_top_and_bottom_h,
                 para_other_non_inline_h,
             );
+            // [B안] 클로저가 만든 필러/원자 유닛은 파일 seg 대응 없음 — 장부 길이 동기화.
+            while unit_seg_ids.len() < units.len() {
+                unit_seg_ids.push(None);
+            }
+        }
+
+        // [B안] 장부-유닛 평행 불일치는 대응 자체가 무효 — 보정 포기(폴백).
+        if unit_seg_ids.len() != units.len() {
+            vpos_mappable = false;
+        }
+
+        // ── [B안 2026-08-27] 분할 래퍼 셀 보정 — 파일 LINE_SEG 실배치로 재정규화 ──
+        // 왜: 이미지·중첩표가 많은 산문 래퍼 셀에서 재측정 유닛 합이 파일 실배치와 최대
+        // 3.67배 어긋나(FHIR pi=49: 유닛 3,864.6px vs 실배치 2,642px) 예산 분할이 실제
+        // 쪽 나눔과 무관한 자리에서 일어나고, 그림은 필러 유닛으로만 예산에 잡혀 실제
+        // 그림이 조각 격자를 넘겨 그려졌다(넘침 최대 +2,040px). 아래한글이 저장한 vpos
+        // 리셋(셀 내부 쪽 나눔)이 실배치 그 자체이므로:
+        //   1) 리셋 경계 유닛에 hard break 를 부여해 조각 경계를 파일과 일치시키고
+        //      (기존 검출은 첫 vpos=0 셀 한정이라 FHIR pi=49 처럼 첫 vpos=500 인 셀은
+        //       하드브레이크가 전혀 안 잡혔다),
+        //   2) 각 구간의 유닛 높이를 실배치 런 높이로 비례 재배율한다(구조·가시 범위 불변
+        //      → 렌더러의 cell_line_ranges_from_cut 대응은 그대로 성립).
+        // 게이트·정합 검증(전폭 셀·리셋≥1·seg 1:1 등)은 wrapper_cell_file_vpos_runs 참조.
+        if vpos_mappable && !units.is_empty() {
+            if let Some(runs) = wrapper_cell_file_vpos_runs(table, cell, self.dpi) {
+                // 런 시작 (문단, seg) → 유닛 인덱스. 첫 런은 항상 유닛 0 부터(seg 없는
+                // 선행 빈 문단이 있어도 그 높이는 첫 구간 재배율에 흡수된다). 이후 런
+                // 경계는 순증가해야 하며, 하나라도 못 찾으면 보정 포기(폴백).
+                let mut bounds: Vec<usize> = Vec::with_capacity(runs.len() + 1);
+                bounds.push(0);
+                let mut ok = true;
+                for run in runs.iter().skip(1) {
+                    let want = Some((run.start_para, run.start_seg));
+                    match unit_seg_ids.iter().position(|id| *id == want) {
+                        Some(idx) => {
+                            if idx <= *bounds.last().unwrap_or(&0) {
+                                ok = false;
+                                break;
+                            }
+                            bounds.push(idx);
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    bounds.push(units.len());
+                    for k in 0..runs.len() {
+                        let (s, e) = (bounds[k], bounds[k + 1]);
+                        if k > 0 {
+                            // 파일이 저장한 쪽 나눔 자리 — 예산과 무관하게 여기서 끊는다.
+                            units[s].hard_break_before = true;
+                        }
+                        let seg_sum: f64 = units[s..e].iter().map(|u| u.height).sum();
+                        if seg_sum > f64::EPSILON {
+                            let f = runs[k].height_px / seg_sum;
+                            for u in &mut units[s..e] {
+                                u.height *= f;
+                            }
+                        } else if e > s {
+                            let per = runs[k].height_px / (e - s) as f64;
+                            for u in &mut units[s..e] {
+                                u.height = per;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let units =

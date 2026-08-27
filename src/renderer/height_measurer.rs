@@ -103,6 +103,213 @@ pub fn is_tac_table_inline_in_para(table: &Table, seg_width: i32, para: &Paragra
     is_tac_table_inline(table, seg_width, &para.text, &para.controls)
 }
 
+
+/// [B안 2026-08-27] 분할 래퍼 셀의 파일 LINE_SEG 실배치 런 1개.
+///
+/// 런 = 셀 내부 vpos 리셋(아래한글이 저장한 셀 내부 쪽 나눔) 사이 구간.
+/// `height_px` 는 그 구간이 실제로 차지한 배치 높이, `start_para`/`start_seg` 는
+/// 런이 시작하는 (셀 내 문단, 문단 내 LINE_SEG) 인덱스 — 컷 모델이 유닛 경계로
+/// 맞추는 데 쓴다.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileVposRun {
+    pub height_px: f64,
+    pub start_para: usize,
+    pub start_seg: usize,
+}
+
+/// [B안 2026-08-27] 분할 래퍼 셀(전폭 셀) 판정 + 파일 LINE_SEG 실배치 런 추출.
+///
+/// 왜: 산문·이미지·중첩표를 담은 전폭 래퍼 셀에서 재측정(compose + corrected_line_height
+/// + 그림 필러 + 중첩표 재측정) 총합이 파일 실배치와 최대 3.67배 어긋나(FHIR 실측:
+/// cut 24,217px vs 파일 실배치 18,275px, 52쪽 vs 정답 47쪽), 반대로 MeasuredTable 의
+/// "마지막 LINE_SEG vpos+lh" 트릭은 vpos 리셋에서 붕괴해 과소(1,055px vs 2,642px)가 된다.
+/// 아래한글이 저장한 LINE_SEG vpos 는 실배치 그 자체이므로, 검증을 통과한 셀에 한해
+/// 이 실배치를 분할 예산·격자 높이의 권위로 삼는다.
+///
+/// 반환 `None` = 게이트/정합 검증 실패 → 호출부는 기존 재측정을 그대로 쓴다(셀 단위 폴백).
+/// 게이트·검증(전부 실측 근거):
+/// - 전폭(row_span=1, col_span≥col_count) 가로쓰기 셀만 — 일반 행기반 표(한 행 여러 셀,
+///   예: FHIR pi=118 24행 표는 파일=조판=렌더 일치)는 절대 건드리지 않는다.
+/// - 내용(텍스트/컨트롤) 있는 문단 전부가 line_segs 를 가져야 함 — 없으면 실배치 사슬이
+///   그 문단을 못 덮는다(FHIR pi=48: 마지막 문단 seg 없음 → 런 247.7px vs 콘텐츠 571.8px).
+/// - 첫 vpos 0~1200HU(상단 문단 여백 허용 — 실측 0/500/1000), 모든 vpos≥0·lh>0,
+///   vpos 전부 동일(HWP3 계열 전부 0) 배제.
+/// - 리셋 ≥ 1 필수 — 파일이 셀을 실제로 쪽 나눈 경우만. 리셋 0 셀은 사슬이 중첩표를
+///   안 덮는 반례가 실측됨(FHIR pi=62: 사슬 507.6px vs 중첩표 82행 실높이 1,832.8px).
+/// - 흐름 소비 객체(비인라인 자리차지 그림·비TAC 중첩표)의 점프 커버리지: 다음 seg 로의
+///   vpos 점프가 선언 높이의 60% 이상이어야 함(사슬이 객체를 실제로 덮는지 확인).
+///   런 꼬리(리셋 직전) 문단의 객체는 점프가 없으므로 선언 높이를 런에 가산한다
+///   (FHIR pi=52 마지막 그림 486.5px → 마지막 런 388.3+486.5=874.8 ≤ 본문 876.9 정합,
+///    pi=49 p11 중첩표 선언 398.3px ≈ 실측정 408.7px).
+pub(crate) fn wrapper_cell_file_vpos_runs(
+    table: &Table,
+    cell: &crate::model::table::Cell,
+    dpi: f64,
+) -> Option<Vec<FileVposRun>> {
+    // [B안 진단] 기각 사유 로그(RHWP_B_CALIB=1 한정) — 게이트 코퍼스에서 "왜 이 셀은
+    // 보정이 안 붙나"를 실측하기 위한 것. 전폭 게이트 통과 후의 기각만 기록(스팸 방지).
+    let rej = |why: &str| -> Option<Vec<FileVposRun>> {
+        if std::env::var("RHWP_B_CALIB").is_ok() {
+            eprintln!(
+                "B_CALIB_REJ: cell=({},{}) tdims=({}x{}) why={}",
+                cell.row, cell.col, table.row_count, table.col_count, why
+            );
+        }
+        None
+    };
+    // 게이트: 전폭 래퍼 셀만. 세로쓰기 셀은 vpos 의미가 달라 제외.
+    if cell.row_span != 1
+        || (cell.col_span as usize) < table.col_count as usize
+        || cell.text_direction != 0
+        || cell.paragraphs.is_empty()
+    {
+        return None;
+    }
+    // 검증 1: 내용 있는 문단은 모두 line_segs 보유 — 아니면 실배치 사슬이 콘텐츠를 못 덮는다.
+    for p in &cell.paragraphs {
+        if p.line_segs.is_empty() && (!p.text.trim().is_empty() || !p.controls.is_empty()) {
+            return rej("content_para_without_segs");
+        }
+    }
+    // 사슬 수집: (문단, seg, vpos, lh) 문단 순서대로.
+    let mut chain: Vec<(usize, usize, i32, i32)> = Vec::new();
+    for (pi, p) in cell.paragraphs.iter().enumerate() {
+        for (si, s) in p.line_segs.iter().enumerate() {
+            chain.push((pi, si, s.vertical_pos, s.line_height));
+        }
+    }
+    let (first_vpos, first_lh) = match chain.first() {
+        Some(&(_, _, v, lh)) => (v, lh),
+        None => return None,
+    };
+    // 검증 2: 한컴 정상 인코딩(첫 vpos 0~1200HU 상단 여백) + 실좌표 존재.
+    if !(0..=1200).contains(&first_vpos) || first_lh <= 0 {
+        return rej("first_vpos_out_of_band");
+    }
+    if !chain.iter().any(|&(_, _, v, _)| v > first_vpos) {
+        return rej("no_real_vpos"); // 전부 같은 좌표(HWP3 파서는 vpos 항상 0) — 실배치 정보 없음
+    }
+    // 흐름 소비 객체의 선언 높이(px) — 렌더 재측정이 아니라 파일 저장값.
+    // non_inline_control_flow_height 와 같은 기준: 비인라인 자리차지만 흐름을 소비.
+    let flow_object_px = |common: &CommonObjAttr| -> f64 {
+        if common.treat_as_char || !matches!(common.text_wrap, TextWrap::TopAndBottom) {
+            return 0.0;
+        }
+        let h = hwpunit_to_px(common.height as i32, dpi);
+        if matches!(common.vert_rel_to, VertRelTo::Para) {
+            if common.flow_with_text {
+                hwpunit_to_px((common.vertical_offset as i32).max(0), dpi) + h
+            } else {
+                0.0
+            }
+        } else {
+            h
+        }
+    };
+    let para_flow_px = |pi: usize| -> f64 {
+        cell.paragraphs[pi]
+            .controls
+            .iter()
+            .map(|c| match c {
+                Control::Picture(pic) => flow_object_px(&pic.common),
+                Control::Shape(sh) => flow_object_px(sh.common()),
+                // 비TAC 중첩표는 항상 흐름 소비 — 선언 높이(파일 표 속성) 사용.
+                Control::Table(t) if !t.common.treat_as_char => {
+                    hwpunit_to_px(t.common.height as i32, dpi)
+                }
+                _ => 0.0,
+            })
+            .sum()
+    };
+    // 런 분해 — cell_units 의 line_reset_before 와 동일 판정식(cur < prev_end = 리셋).
+    // 런 높이는 "그 조각의 마지막 vpos+lh"(조각 상단 0 기준) — 상단 문단 여백 포함이
+    // 실제 차지 공간이고, 연속 조각도 같은 기준으로 대칭이다.
+    // (pure = 사슬만의 높이, ext = 런 꼬리(리셋 직전) 문단의 흐름 객체 선언 높이 가산.
+    //  꼬리 객체는 다음 seg 점프가 없어 사슬이 못 덮는다 — FHIR pi=52 마지막 그림 486.5px.)
+    let mut raw: Vec<(f64, f64, usize, usize)> = Vec::new(); // (pure, ext, start_para, start_seg)
+    let mut cur_start: (usize, usize) = (chain[0].0, chain[0].1);
+    let mut prev_end: i32 = chain[0].2 + chain[0].3;
+    let mut prev_para: usize = chain[0].0;
+    for &(pi, si, v, lh) in &chain[1..] {
+        if v < 0 || lh <= 0 {
+            return rej("bad_coord"); // 비정상 좌표 — 신뢰 불가
+        }
+        if prev_end > 0 && v < prev_end {
+            // 리셋 = 새 쪽 조각 시작. 직전 런 확정.
+            raw.push((
+                hwpunit_to_px(prev_end, dpi),
+                para_flow_px(prev_para),
+                cur_start.0,
+                cur_start.1,
+            ));
+            cur_start = (pi, si);
+        } else {
+            // 같은 런 내 전진 — 직전 문단의 흐름 객체 점프 커버리지 검증.
+            // (점프가 선언 높이의 60% 미만이면 사슬이 객체를 안 덮는 배치 → 전체 폴백)
+            if pi != prev_para {
+                let flow = para_flow_px(prev_para);
+                if flow > 0.5 {
+                    let jump = hwpunit_to_px(v - prev_end, dpi);
+                    if jump < flow * 0.6 {
+                        return rej("jump_coverage");
+                    }
+                }
+            }
+        }
+        prev_end = v + lh;
+        prev_para = pi;
+    }
+    raw.push((
+        hwpunit_to_px(prev_end, dpi),
+        para_flow_px(prev_para),
+        cur_start.0,
+        cur_start.1,
+    ));
+    // 검증 3: 리셋 ≥ 1(파일이 실제로 쪽을 나눈 셀만) + 모든 런 양수.
+    if raw.len() < 2 {
+        return rej("no_reset");
+    }
+    if raw.iter().any(|&(p, e, _, _)| p + e <= 0.0) {
+        return rej("nonpositive_run");
+    }
+    // 꼬리 확장 캡: 선언 높이는 상한이라(아래한글은 실배치에서 몇 px 눌러 담는다) 확장이
+    // 런을 쪽 높이 위로 살짝 밀면(실측 pi=49 run1 880.6 > 본문 876.9) 예산 컷이 런
+    // 중간을 잘라 조각(쪽)이 하나씩 는다. 순수 vpos 런의 최대값 = 그 셀에서 아래한글이
+    // 실증한 "한 쪽에 담긴 최대 높이"이므로 확장 런을 그 값으로 캡한다(순수 런은 불변).
+    let pure_max = raw
+        .iter()
+        .map(|&(p, _, _, _)| p)
+        .fold(0.0f64, f64::max);
+    let runs: Vec<FileVposRun> = raw
+        .into_iter()
+        .map(|(pure, ext, sp, ss)| FileVposRun {
+            height_px: if ext > 0.0 {
+                (pure + ext).min(pure_max.max(pure))
+            } else {
+                pure
+            },
+            start_para: sp,
+            start_seg: ss,
+        })
+        .collect();
+    // [B안 진단] RHWP_B_CALIB=1 이면 보정 발동 셀을 기록(게이트 코퍼스 영향 범위 확인용).
+    if std::env::var("RHWP_B_CALIB").is_ok() {
+        eprintln!(
+            "B_CALIB: cell=({},{}) span=({},{}) tdims=({}x{}) runs={:?}",
+            cell.row,
+            cell.col,
+            cell.row_span,
+            cell.col_span,
+            table.row_count,
+            table.col_count,
+            runs.iter()
+                .map(|r| (r.height_px * 10.0).round() / 10.0)
+                .collect::<Vec<_>>(),
+        );
+    }
+    Some(runs)
+}
+
 fn empty_paragraph_fallback_line_metrics(
     para: &Paragraph,
     styles: &ResolvedStyleSet,
@@ -1268,7 +1475,12 @@ impl HeightMeasurer {
                     .paragraphs
                     .iter()
                     .all(crate::renderer::para_has_no_stored_line_segs);
-                let content_height = if has_nested_table_in_cell && cell_all_no_ls {
+                // [B안 2026-08-27] 분할 래퍼 셀은 파일 LINE_SEG 실배치(런 합)를 콘텐츠
+                // 높이의 권위로 쓴다 — 검증 실패 셀은 기존 경로 유지(폴백).
+                let file_runs = wrapper_cell_file_vpos_runs(table, cell, self.dpi);
+                let content_height = if let Some(runs) = &file_runs {
+                    runs.iter().map(|r| r.height_px).sum::<f64>()
+                } else if has_nested_table_in_cell && cell_all_no_ls {
                     // [#2148 실험] NO_LS 셀은 vpos 사다리가 없어 nested_bottom 의
                     // para_top(첫 lineseg vpos)=0 → 위 텍스트 문단이 소거된다
                     // (80168 pi=271 r6: 텍스트 2줄 + 중첩 99.7 → max 로 99.7 과소,
