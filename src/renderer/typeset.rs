@@ -8466,12 +8466,15 @@ impl TypesetEngine {
         let raw_spacing_before = para_style.map(|s| s.spacing_before).unwrap_or(0.0);
         let spacing_after = para_style.map(|s| s.spacing_after).unwrap_or(0.0);
 
-        // [Task #998 실험] spacing_before=0 으로 강제 — 효과 측정용
-        let spacing_before = if para.line_segs.is_empty() && !para.text.is_empty() {
-            0.0
-        } else {
-            raw_spacing_before
-        };
+        // [2026-08-27 재측정 눌림 교정] 종전 "[Task #998 실험] line_segs 없는 문단은
+        // spacing_before=0 강제(효과 측정용)"를 제거 — 그리기(paragraph_layout.rs 의
+        // `y += spacing_before`)는 seg 유무와 무관하게 문단 앞 간격을 적용하므로, 조판
+        // 높이에서만 0 으로 두면 seg 없는 문단마다 그 간격만큼 쪽이 과적된다(실측:
+        // 성과요구수준서 — 본문 3,487 문단 중 2,713 이 PARA_LINE_SEG 자체가 없고 그중
+        // 2,704 가 spacing_before>0, 총 40,280px ≈ 본문높이 40쪽분 → 쪽수 195 vs
+        // 아래한글 정답 218(−23), 140쪽에서 합 13,113px 이 쪽 밖에 그려져 잘림.
+        // 문단당 실그리기 32.3px = spacing_before 13.3 + 글꼴×160% 19.0 으로 산수 일치).
+        let spacing_before = raw_spacing_before;
         // [Task #874 Case 3] `<...>` 단독 paragraph 의 paragraph-level extra spacing 제거.
         // 이전 #866 Stage 2 는 paragraph 위·아래 각 +20px (총 +40px) 을 paragraph 자체 height
         // 에 포함시켰으나, typeset 의 zone 전환 패딩(solo_zone_pad +16px enter +16px leave)
@@ -8916,7 +8919,41 @@ impl TypesetEngine {
             .last()
             .map(|s| s.vertical_pos + s.line_height + s.line_spacing);
 
-        if forced_page_break_line.is_none() && st.current_height + fmt.height_for_fit <= available {
+        // [2026-08-28 쪽꼬리 파일-실증 배치] 단단에서 cur_h 가 이 문단의 파일 실배치
+        // (LINE_SEG vpos)와 ≤4px 로 정렬돼 있고 문단 내 vpos 리셋이 없으면, 아래한글이
+        // 이 문단을 통째로 현재 쪽에 담았음이 파일에 실증된 것이다 — fit 미세 실패
+        // (안전마진 4px·spacing_after/꼬리 줄간격 포함 산식·존 오프셋 추정 오차)로
+        // 다음 쪽에 밀지 않고 그대로 배치한다. 밀면 직후 문단의 명시 쪽나누기(divide 0x04)
+        // 또는 vpos-reset 가드가 두 번째 절단을 만들어 "밀린 문단 홀로 남는 고아 쪽"이
+        // +1 씩 생긴다(분만취약지 실측: 348 vs 아래한글 340 중 5쪽이 이 부류 — 전역
+        // pi=487·1181·1214·2688·3255, fit 초과분 0.6~5.3px 인데 파일은 전부 같은 쪽에
+        // 수용: 예 pi=1181 cur_h=754.0 = vpos 56550 정렬, 파일 끝 768.0px ≤ 본문 771.1).
+        // 게이트: 실좌표(first_vpos>0·비합성)·내부 리셋 없음·정렬 ≤4px·파일 끝이
+        // available+12px 이내(병리 좌표 방어). 표 문단은 이 함수에 오지 않으므로 무관.
+        let file_attests_fit = st.col_count == 1
+            && !para.line_segs.is_empty()
+            && {
+                let first = &para.line_segs[0];
+                let first_ok = !is_synthetic_line_seg(first) && first.vertical_pos > 0;
+                let no_reset = para
+                    .line_segs
+                    .windows(2)
+                    .all(|w| w[1].vertical_pos >= w[0].vertical_pos);
+                let aligned = (st.current_height
+                    - hwpunit_to_px(first.vertical_pos, self.dpi))
+                .abs()
+                    <= 4.0;
+                let file_end_px = para
+                    .line_segs
+                    .last()
+                    .map(|s| hwpunit_to_px(s.vertical_pos + s.line_height, self.dpi))
+                    .unwrap_or(f64::MAX);
+                first_ok && no_reset && aligned && file_end_px <= available + 12.0
+            };
+
+        if forced_page_break_line.is_none()
+            && (st.current_height + fmt.height_for_fit <= available || file_attests_fit)
+        {
             // place: 전체 배치
             st.current_items.push(PageItem::FullParagraph {
                 para_index: para_idx,
