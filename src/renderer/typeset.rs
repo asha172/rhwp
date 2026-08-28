@@ -10873,6 +10873,56 @@ impl TypesetEngine {
                             end_row = r;
                             continue;
                         }
+                        // [2026-08-28 행경계 분할] RowBreak 표의 무-hard-break 보호 블록은
+                        // 한컴이 행 경계에서 가른다(#474 정책. 실측: 분만 sec2 16행 표
+                        // rows13-14 블록(r13c0 rs=2 라벨 108px) — 아래한글은 r12+r13 | r14
+                        // 로 갈라 조각 7개, rhwp 통째 이월은 조각 8개 = +1쪽). #1145 의
+                        // 보호 목적(라벨 셀 시각 절단 방지)은 유지: 블록의 모든 rs>1 셀
+                        // 콘텐츠가 앞 조각 격자 안에 온전히 들어가는 경우에만 허용.
+                        // 행 전체 배치(컷 없음)라 셀 내부는 안 자른다 — 연속분은 기존
+                        // 큰 블록(>3행) 행 단위 분할과 같은 PartialTable 계약을 쓴다.
+                        if mt.allows_row_break_split()
+                            && !rowbreak_rowspan_block
+                            && !mt.cells.is_empty()
+                        {
+                            let mut fit_end = b_start;
+                            let mut acc = 0.0f64;
+                            for br in b_start..b_end {
+                                let h = cut_row_h[br] + if br > b_start { cs } else { 0.0 };
+                                if consumed + cs_before + acc + h <= avail_for_rows {
+                                    acc += h;
+                                    fit_end = br + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let labels_fit = fit_end > b_start
+                                && fit_end < b_end
+                                && mt
+                                    .cells
+                                    .iter()
+                                    .filter(|c| {
+                                        c.row_span > 1 && c.row >= b_start && c.row < b_end
+                                    })
+                                    .all(|c| {
+                                        c.row < fit_end && {
+                                            let span_end = fit_end.min(c.row + c.row_span);
+                                            let avail_px: f64 = (c.row..span_end)
+                                                .map(|x| cut_row_h[x])
+                                                .sum::<f64>()
+                                                + cs * span_end.saturating_sub(c.row + 1) as f64;
+                                            c.total_content_height
+                                                + c.padding_top
+                                                + c.padding_bottom
+                                                <= avail_px + 0.5
+                                        }
+                                    });
+                            if labels_fit {
+                                consumed += cs_before + acc;
+                                end_row = fit_end;
+                                break;
+                            }
+                        }
                         end_row = r;
                         break;
                     }
