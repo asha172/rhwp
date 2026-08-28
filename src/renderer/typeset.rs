@@ -11059,15 +11059,28 @@ impl TypesetEngine {
             }
 
             if end_row >= row_count && split_end_limit == 0.0 {
+                // [빈 조각 금지 2026-08-28] 마지막 조각이 아무것도 안 그리면 쪽을 주지 않는다.
+                //
+                // 종전엔 (a) RowBreak 표 한정, (b) 25px 미만(MIN_TOP_KEEP_PX), (c) 문단 단위
+                // 가시성 판정이었다. 셋 다 실측에서 빈 쪽을 놓쳤다 — FHIR 인력투입산정의
+                // pi=48 꼬리 39.8px · pi=75 꼬리 84.5px 는 쪽 전체가 글자 0개·그림 0개인데도
+                // (b) 로 걸리거나 (c) 가 "가시"로 오판해 통과했고, 그 두 조각이 쪽 2개를
+                // 통째로 먹었다(50쪽 → 48쪽, 아래한글 정답 47쪽).
+                //
+                // 임계는 필요 없다: "그려지는 게 하나도 없다" 는 그 자체로 완결된 조건이라
+                // 높이가 얼마든 그 조각은 쪽을 받을 이유가 없다. 판정은 유닛 단위
+                // `row_cut_range_draws_anything` 로 정확히 한다(문단 단위는 그림 문단의
+                // 필러 유닛까지 "가시"로 세어 못 거른다).
+                //
+                // 남긴 가드: 연속 조각일 것(첫 조각 = 표 전체 기각이 되면 안 됨) · 블록 컷이
+                // 아닐 것(컷 인덱스 의미가 행 단위와 다름) · 캡션이 없을 것(캡션은 그려야 함).
                 let skip_terminal_empty_sliver = is_continuation
                     && !start_cut.is_empty()
                     && !start_cut_is_block
-                    && mt.allows_row_break_split()
                     && caption_overhead <= 0.5
-                    && partial_height < MIN_TOP_KEEP_PX
                     && (cursor_row..end_row).all(|r| {
                         let su: &[usize] = if r == cursor_row { &start_cut } else { &[] };
-                        !layout_engine.row_cut_range_has_visible_content(table, r, su, &[], styles)
+                        !layout_engine.row_cut_range_draws_anything(table, r, su, &[], styles)
                     });
                 if skip_terminal_empty_sliver {
                     break;

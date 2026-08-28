@@ -190,6 +190,11 @@ pub(super) struct CellUnit {
     /// [Task #1073] 이 유닛이 중첩 표의 한 행을 표현하면 그 행 인덱스. 텍스트/일반 유닛은 None.
     /// 분할 행에서 컷 → `NestedTableSplit`(중첩행 범위) 매핑에 사용.
     nested_row: Option<usize>,
+    /// [빈 조각 금지 2026-08-28] 이 유닛이 렌더 시 실제로 무언가를 그리는가.
+    /// 텍스트 줄 = 공백 아닌 글자 ≥1, 중첩 표 행/원자 = 참, 빈 문단·비인라인 필러 = 거짓.
+    /// 분할 결과 조각이 이 값 참인 유닛을 하나도 안 가지면 그 조각은 "글자 0개짜리 쪽"이
+    /// 되므로(FHIR p.10·p.34 실측) 그 분할 자체를 금지한다.
+    has_content: bool,
 }
 
 /// 중첩 표 부분 렌더링을 위한 행 범위 정보
@@ -4217,6 +4222,8 @@ impl LayoutEngine {
                             vis_start: 0,
                             vis_end: line_count.max(1),
                             nested_row: Some(ri),
+                            // 중첩 표의 한 행 — 격자·셀 내용이 실제로 그려진다.
+                            has_content: true,
                         });
                         // [B안] 중첩행 유닛: 문단 자체는 seg 로 시작하므로 첫 행만 대응.
                         unit_seg_ids.push(if ri == 0 && !p.line_segs.is_empty() {
@@ -4287,6 +4294,9 @@ impl LayoutEngine {
                     vis_start: 0,
                     vis_end: line_count.max(1),
                     nested_row: None,
+                    // 원자 유닛 — 중첩 표(격자)가 있거나 가시 글자가 있으면 그려진다.
+                    // 둘 다 없으면 높이만 있는 빈 문단(400HU 자리표시자)이라 아무것도 안 그린다.
+                    has_content: nested_h > 0.0 || !p.text.trim().is_empty(),
                 });
                 // [B안] 원자 유닛: seg 보유 문단이면 그 첫 seg 로 시작.
                 unit_seg_ids.push(if p.line_segs.is_empty() {
@@ -4326,6 +4336,14 @@ impl LayoutEngine {
                         vis_start: li,
                         vis_end: li + 1,
                         nested_row: None,
+                        // 텍스트 줄 — 공백 아닌 글자가 하나라도 있어야 그려진다.
+                        has_content: line.runs.iter().any(|r| {
+                            !r.display_text
+                                .as_deref()
+                                .unwrap_or(&r.text)
+                                .trim()
+                                .is_empty()
+                        }),
                     });
                     // [B안] 줄 유닛 = 같은 인덱스의 파일 seg (1:1 일 때만).
                     unit_seg_ids.push(if lines_match_segs { Some((pi, li)) } else { None });
@@ -4364,6 +4382,9 @@ impl LayoutEngine {
                         vis_start: 0,
                         vis_end: 0,
                         nested_row: None,
+                        // 비인라인 그림/도형의 흐름 높이만 채우는 필러 — 가시 줄이 없다
+                        // (그림 자체는 앵커 문단 기준으로 따로 그려진다).
+                        has_content: false,
                     });
                     // [B안] 필러는 파일 seg 대응 없음 — 직전 구간에 흡수된다.
                     unit_seg_ids.push(None);
@@ -4461,6 +4482,8 @@ impl LayoutEngine {
         row_cells.sort_by_key(|c| c.col);
 
         let mut end_cut: RowCut = Vec::with_capacity(row_cells.len());
+        let mut cell_units_all: Vec<Vec<CellUnit>> = Vec::with_capacity(row_cells.len());
+        let mut starts: Vec<usize> = Vec::with_capacity(row_cells.len());
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
@@ -4495,6 +4518,25 @@ impl LayoutEngine {
                 consumed_height = h;
             }
             end_cut.push(j);
+            starts.push(start);
+            cell_units_all.push(units);
+        }
+        if Self::extend_cut_past_empty_fragment(
+            &cell_units_all,
+            &starts,
+            &mut end_cut,
+            avail_height,
+            None,
+        ) {
+            Self::recompute_after_extend(
+                &cell_units_all,
+                &starts,
+                &end_cut,
+                &mut hit_hard_break,
+                &mut fully_consumed,
+                &mut consumed_height,
+                None,
+            );
         }
         RowCutResult {
             end_cut,
@@ -4528,6 +4570,8 @@ impl LayoutEngine {
         cells.sort_by_key(|c| (c.row, c.col));
 
         let mut end_cut: RowCut = Vec::with_capacity(cells.len());
+        let mut cell_units_all: Vec<Vec<CellUnit>> = Vec::with_capacity(cells.len());
+        let mut starts: Vec<usize> = Vec::with_capacity(cells.len());
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
@@ -4559,6 +4603,25 @@ impl LayoutEngine {
                 consumed_height = h;
             }
             end_cut.push(j);
+            starts.push(start);
+            cell_units_all.push(units);
+        }
+        if Self::extend_cut_past_empty_fragment(
+            &cell_units_all,
+            &starts,
+            &mut end_cut,
+            avail_height,
+            None,
+        ) {
+            Self::recompute_after_extend(
+                &cell_units_all,
+                &starts,
+                &end_cut,
+                &mut hit_hard_break,
+                &mut fully_consumed,
+                &mut consumed_height,
+                None,
+            );
         }
         RowCutResult {
             end_cut,
@@ -4588,6 +4651,9 @@ impl LayoutEngine {
         cells.sort_by_key(|c| (c.row, c.col));
 
         let mut end_cut: RowCut = Vec::with_capacity(cells.len());
+        let mut cell_units_all: Vec<Vec<CellUnit>> = Vec::with_capacity(cells.len());
+        let mut starts: Vec<usize> = Vec::with_capacity(cells.len());
+        let mut cell_row_offsets: Vec<f64> = Vec::with_capacity(cells.len());
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
@@ -4629,12 +4695,139 @@ impl LayoutEngine {
                 consumed_height = consumed_height.max(row_offset + h);
             }
             end_cut.push(j);
+            starts.push(start);
+            cell_row_offsets.push(row_offset);
+            cell_units_all.push(units);
+        }
+        if Self::extend_cut_past_empty_fragment(
+            &cell_units_all,
+            &starts,
+            &mut end_cut,
+            avail_height,
+            Some(&cell_row_offsets),
+        ) {
+            Self::recompute_after_extend(
+                &cell_units_all,
+                &starts,
+                &end_cut,
+                &mut hit_hard_break,
+                &mut fully_consumed,
+                &mut consumed_height,
+                Some(&cell_row_offsets),
+            );
         }
         RowCutResult {
             end_cut,
             hit_hard_break,
             fully_consumed,
             consumed_height,
+        }
+    }
+
+    /// [빈 조각 금지 2026-08-28] "글자 0개짜리 조각" 을 만드는 분할을 취소한다.
+    ///
+    /// 왜: 셀 유닛 중에는 렌더 시 아무것도 그리지 않는 것이 섞여 있다 — 비인라인
+    /// 그림/도형의 흐름 높이만 채우는 필러(`vis_start==vis_end`), 빈 문단, 글자 없는 줄.
+    /// 컷이 그런 유닛 위에 떨어지면 다음 조각은 셀 clip 그룹과 테두리만 있고 글자가
+    /// 0개인 쪽이 되어 쪽 하나를 통째로 낭비한다(실측 FHIR 인력투입산정: pi=49 →
+    /// 10쪽, pi=75 → 34쪽이 글자수 0 · 그림 0. 두 쪽 다 쪽 전체가 공백).
+    ///
+    /// 규칙은 임계 없이 성립한다: **분할 결과 조각에 실제 콘텐츠 유닛이 하나도 없으면
+    /// 그 분할을 하지 않는다**(앞 조각이 흡수). 안 그려지는 유닛을 앞으로 당기는 것이라
+    /// 렌더 결과는 불변이고, 예산을 넘겨도 그려지는 게 없어 넘침이 생기지 않는다.
+    ///
+    /// 다음 조각의 범위 = 각 셀에서 `[컷, 그 뒤 첫 하드브레이크)` — `advance_*` 가
+    /// 시작 유닛을 무조건 소비하고(진행 보장) 그다음 하드브레이크(vpos 리셋)에서
+    /// 멈추기 때문이다. 예산이 더 짧게 끊어도 그 부분집합이라 여전히 콘텐츠 0개다.
+    ///
+    /// **모든** 셀에서 콘텐츠가 0개일 때만 전진시킨다 — 한 셀이라도 콘텐츠가 있으면
+    /// 그 조각은 빈 조각이 아니므로 건드리지 않는다. 전진 후에도 다음 조각이 여전히
+    /// 비면 반복한다. 컷은 앞으로만 움직이므로 페이지네이터의 진행 보장은 유지된다.
+    fn extend_cut_past_empty_fragment(
+        cell_units_all: &[Vec<CellUnit>],
+        starts: &[usize],
+        end_cut: &mut [usize],
+        avail_height: f64,
+        row_offsets: Option<&[f64]>,
+    ) -> bool {
+        let mut changed = false;
+        loop {
+            let mut cand: Vec<usize> = end_cut.to_vec();
+            let mut has_content = false;
+            let mut advanced = false;
+            for (i, units) in cell_units_all.iter().enumerate() {
+                let s = cand[i];
+                if s >= units.len() {
+                    continue;
+                }
+                let mut j = s + 1;
+                while j < units.len() && !units[j].hard_break_before {
+                    j += 1;
+                }
+                if units[s..j].iter().any(|u| u.has_content) {
+                    has_content = true;
+                    break;
+                }
+                // ★흡수는 이 조각의 예산 안에서만 한다. 예산을 넘겨 흡수하면 셀 격자
+                // (점선 테두리)가 조각 높이를 따라 쪽 밖으로 그려져 넘침이 된다
+                // (실측 FHIR pi=75: 격자 909.0px vs 예산 835.5px → +22.1px 넘침).
+                // 예산 밖 빈 꼬리는 흡수 대신 "빈 종단 조각 기각"(typeset.rs)이 처리한다.
+                let off = row_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
+                let h: f64 = units[starts[i]..j].iter().map(|u| u.height).sum();
+                if off + h > avail_height {
+                    has_content = true;
+                    break;
+                }
+                cand[i] = j;
+                advanced = true;
+            }
+            if has_content || !advanced {
+                return changed;
+            }
+            end_cut.copy_from_slice(&cand);
+            changed = true;
+        }
+    }
+
+    /// [빈 조각 금지 2026-08-28] 컷 전진 후 `RowCutResult` 파생값을 다시 계산한다.
+    /// `hit_hard_break` 는 단조 증가(원래 참이면 참 유지) — 전진이 하드브레이크
+    /// 자리에서 멈췄으면 참으로 올린다.
+    #[allow(clippy::too_many_arguments)]
+    fn recompute_after_extend(
+        cell_units_all: &[Vec<CellUnit>],
+        starts: &[usize],
+        end_cut: &[usize],
+        hit_hard_break: &mut bool,
+        fully_consumed: &mut bool,
+        consumed_height: &mut f64,
+        row_offsets: Option<&[f64]>,
+    ) {
+        *fully_consumed = true;
+        *consumed_height = 0.0;
+        for (i, units) in cell_units_all.iter().enumerate() {
+            let start = starts[i];
+            let end = end_cut[i];
+            let h: f64 = units[start..end].iter().map(|u| u.height).sum();
+            let off = row_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
+            // row_offsets 변형은 원래도 h>0 일 때만 offset 을 더했다 — 그 규칙을 따른다.
+            let cand = if row_offsets.is_some() {
+                if h > 0.0 {
+                    off + h
+                } else {
+                    0.0
+                }
+            } else {
+                h
+            };
+            if cand > *consumed_height {
+                *consumed_height = cand;
+            }
+            if end < units.len() {
+                *fully_consumed = false;
+                if units[end].hard_break_before {
+                    *hit_hard_break = true;
+                }
+            }
         }
     }
 
@@ -4883,6 +5076,45 @@ impl LayoutEngine {
                 .iter()
                 .any(|unit| Self::cell_unit_has_visible_content(cell, unit))
             {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// [빈 조각 금지 2026-08-28] 컷 범위 `[start_cut, end_cut)` 안에 **실제로 그려지는**
+    /// 유닛이 하나라도 있는가.
+    ///
+    /// `row_cut_range_has_visible_content` 와의 차이: 저쪽은 **문단 단위**라 그림이 달린
+    /// 문단의 유닛이면 (그림 흐름 높이만 채우는 필러여도) 전부 "가시"로 본다. 그래서
+    /// 글자·그림이 하나도 안 그려지는 조각을 못 걸러낸다(실측 FHIR pi=48 꼬리 39.8px ·
+    /// pi=75 꼬리 84.5px — 둘 다 쪽 전체가 글자 0개·그림 0개인데 저 술어로는 "가시"였다).
+    /// 이쪽은 **유닛 단위** `has_content` 를 본다.
+    pub(crate) fn row_cut_range_draws_anything(
+        &self,
+        table: &crate::model::table::Table,
+        row: usize,
+        start_cut: &[usize],
+        end_cut: &[usize],
+        styles: &ResolvedStyleSet,
+    ) -> bool {
+        let mut row_cells: Vec<&crate::model::table::Cell> = table
+            .cells
+            .iter()
+            .filter(|c| c.row as usize == row && c.row_span == 1)
+            .collect();
+        row_cells.sort_by_key(|c| c.col);
+
+        for (i, cell) in row_cells.iter().enumerate() {
+            let units = self.cell_units(cell, table, styles);
+            let su = start_cut.get(i).copied().unwrap_or(0).min(units.len());
+            let eu = end_cut
+                .get(i)
+                .copied()
+                .unwrap_or(units.len())
+                .clamp(su, units.len());
+            if units[su..eu].iter().any(|u| u.has_content) {
                 return true;
             }
         }
@@ -5168,9 +5400,15 @@ mod row_cut_tests {
     /// line_height=1200 HU (=16 px @96dpi), line_spacing=0 인 N줄 텍스트 문단.
     /// vpos 는 vpos_start 부터 1200 HU 간격.
     fn text_para(n_lines: usize, vpos_start: i32) -> Paragraph {
+        // [빈 조각 금지 2026-08-28] 줄마다 **실제 글자**를 넣는다(줄당 4자, text_start 로 분배).
+        // 종전 픽스처는 좌표만 있고 글자가 없어, 유닛의 `has_content` 가 전부 거짓이 되어
+        // "이 조각은 아무것도 안 그린다" 규칙이 정상 발동했다 — 이름이 text_para 인데 글자가
+        // 없던 것이 문제이지 규칙의 회귀가 아니다(실문서에선 빈 문단만 그렇게 판정된다).
         Paragraph {
+            text: "가나다라".repeat(n_lines),
             line_segs: (0..n_lines)
                 .map(|i| LineSeg {
+                    text_start: (i * 4) as u32,
                     vertical_pos: vpos_start + i as i32 * 1200,
                     line_height: 1200,
                     line_spacing: 0,
@@ -5328,15 +5566,21 @@ mod row_cut_tests {
     fn test_advance_row_cut_rowbreak_rewinds_internal_hard_break_orphan() {
         let eng = LayoutEngine::new(96.0);
         let styles = ResolvedStyleSet::default();
+        // [빈 조각 금지 2026-08-28] 글자를 넣는다 — 좌표만 있는 문단은 "아무것도 안 그림"
+        // 으로 정상 판정되어 되감기 이전에 컷이 전진해 버린다(규칙의 의도된 동작).
+        // 이 테스트가 검증하려는 건 **내부 vpos 리셋의 되감기**이므로 내용은 있어야 한다.
         let internal_reset = Paragraph {
+            text: "가나다라마바사아".to_string(),
             line_segs: vec![
                 LineSeg {
+                    text_start: 0,
                     vertical_pos: 0,
                     line_height: 1200,
                     line_spacing: 0,
                     ..Default::default()
                 },
                 LineSeg {
+                    text_start: 4,
                     vertical_pos: 0,
                     line_height: 1200,
                     line_spacing: 0,
