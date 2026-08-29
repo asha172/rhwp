@@ -6049,24 +6049,33 @@ impl LayoutEngine {
                         }
                     }
                 }
+                // [컷 게이트 2026-08-29 — 실험 연쇄 V1~V3·이분 A 의 결론]
+                // ① 강제 하드브레이크는 **제거**: FHIR 47쪽 정답은 재배율만으로 성립
+                //    (V3 실측)하고, 브레이크는 잘림(V1: FHIR 530px)만 보탰다.
+                // ② 재배율은 파일/재측정 총비가 **(0.90, 1.25) 대역일 때만** — 근접
+                //    측정의 정규화만 가치가 있다(FHIR 0.94~1.02 ✓). 대역 밖은 해악 실측:
+                //    1.568(통합검사 hwpx +1쪽)·0.681/0.826(연구개발 왜곡). 골: 0.826‖0.944,
+                //    1.132‖1.568. 구간별 재배율은 유지(경계는 파일 런 그대로, 브레이크만 없음).
                 if ok {
                     bounds.push(units.len());
-                    for k in 0..runs.len() {
-                        let (s, e) = (bounds[k], bounds[k + 1]);
-                        if k > 0 {
-                            // 파일이 저장한 쪽 나눔 자리 — 예산과 무관하게 여기서 끊는다.
-                            units[s].hard_break_before = true;
-                        }
-                        let seg_sum: f64 = units[s..e].iter().map(|u| u.height).sum();
-                        if seg_sum > f64::EPSILON {
-                            let f = runs[k].height_px / seg_sum;
-                            for u in &mut units[s..e] {
-                                u.height *= f;
-                            }
-                        } else if e > s {
-                            let per = runs[k].height_px / (e - s) as f64;
-                            for u in &mut units[s..e] {
-                                u.height = per;
+                    let units_total: f64 = units.iter().map(|u| u.height).sum();
+                    let runs_total: f64 = runs.iter().map(|r| r.height_px).sum();
+                    let ratio = runs_total / units_total.max(1.0);
+                    if ratio > 0.90 && ratio < 1.25 {
+                        for k in 0..runs.len() {
+                            let (s, e) = (bounds[k], bounds[k + 1]);
+                            let seg_sum: f64 =
+                                units[s..e].iter().map(|u| u.height).sum();
+                            if seg_sum > f64::EPSILON {
+                                let f = runs[k].height_px / seg_sum;
+                                for u in &mut units[s..e] {
+                                    u.height *= f;
+                                }
+                            } else if e > s {
+                                let per = runs[k].height_px / (e - s) as f64;
+                                for u in &mut units[s..e] {
+                                    u.height = per;
+                                }
                             }
                         }
                     }

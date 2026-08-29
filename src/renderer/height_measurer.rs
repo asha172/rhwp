@@ -1478,9 +1478,9 @@ impl HeightMeasurer {
                 // [B안 2026-08-27] 분할 래퍼 셀은 파일 LINE_SEG 실배치(런 합)를 콘텐츠
                 // 높이의 권위로 쓴다 — 검증 실패 셀은 기존 경로 유지(폴백).
                 let file_runs = wrapper_cell_file_vpos_runs(table, cell, self.dpi);
-                let content_height = if let Some(runs) = &file_runs {
-                    runs.iter().map(|r| r.height_px).sum::<f64>()
-                } else if has_nested_table_in_cell && cell_all_no_ls {
+                // [B안 게이트 계측] 파일 실배치와 재측정(폴백)의 셀별 괴리 — 폴백을 항상
+                // 계산해 비율을 남긴다(게이트 임계는 이 분포의 골에서만 고른다).
+                let fallback_h = if has_nested_table_in_cell && cell_all_no_ls {
                     // [#2148 실험] NO_LS 셀은 vpos 사다리가 없어 nested_bottom 의
                     // para_top(첫 lineseg vpos)=0 → 위 텍스트 문단이 소거된다
                     // (80168 pi=271 r6: 텍스트 2줄 + 중첩 99.7 → max 로 99.7 과소,
@@ -1584,6 +1584,23 @@ impl HeightMeasurer {
                     } else {
                         additive.max(wrap_bottom)
                     }
+                };
+                // [B안 게이트 2026-08-29] 파일 실배치 권위는 재측정이 **총체적으로
+                // 과소**일 때만(비율 ≥ 2.5). 전수 42문서 58셀 분포: 유해 사례(연구개발
+                // 0.83 수축·통합검사 1.57·매뉴얼 2.17 — 잘림 +2,271px·쪽 왜곡)와 유익
+                // 사례(FHIR 3.21 — 53→47쪽 정답)가 2.17‖3.21 갭으로 갈린다. 임계 2.5 는
+                // 그 골의 한가운데다(경증 0.83~1.16 다수는 재측정이 이미 옳음).
+                const FILE_VPOS_AUTHORITY_MIN_RATIO: f64 = 2.5;
+                let content_height = match &file_runs {
+                    Some(runs) => {
+                        let file_h: f64 = runs.iter().map(|r| r.height_px).sum();
+                        if file_h >= fallback_h.max(1.0) * FILE_VPOS_AUTHORITY_MIN_RATIO {
+                            file_h
+                        } else {
+                            fallback_h
+                        }
+                    }
+                    None => fallback_h,
                 };
 
                 // 패딩 포함 총 필요 높이
