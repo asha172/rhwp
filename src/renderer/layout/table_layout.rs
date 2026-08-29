@@ -5431,6 +5431,20 @@ impl LayoutEngine {
                     } else {
                         self.resolve_row_heights_for_content(nt, ncol, nrow, None, styles, true)
                     };
+                    // [빈 조각 정밀화 2026-08-29] 행별 실글자 유무 — 격자만 그려지는 빈
+                    // 기입란 행이 has_content=참으로 잡히면 "빈 종단 조각 기각"(typeset)과
+                    // 빈 조각 흡수가 모두 막힌다(실측 P-HIS p.198: 격자 25개·글자 0의
+                    // 유령 쪽). 행에 공백 아닌 글자가 있을 때만 참.
+                    let mut row_has_glyph = vec![false; nrow];
+                    for c in &nt.cells {
+                        if c.paragraphs.iter().any(|pp| !pp.text.trim().is_empty()) {
+                            let r0 = c.row as usize;
+                            let r1 = (r0 + (c.row_span.max(1) as usize)).min(nrow);
+                            for r in r0..r1 {
+                                row_has_glyph[r] = true;
+                            }
+                        }
+                    }
                     let ncs = hwpunit_to_px(nt.cell_spacing as i32, self.dpi);
                     let om_top = hwpunit_to_px(nt.outer_margin_top as i32, self.dpi);
                     let om_bot = hwpunit_to_px(nt.outer_margin_bottom as i32, self.dpi);
@@ -5469,8 +5483,9 @@ impl LayoutEngine {
                             mixed_nested_content_height: 0.0,
                             top_and_bottom_flow: false,
                             empty_spacer: false,
-                            // 중첩 표의 한 행 — 격자·셀 내용이 실제로 그려진다.
-                            has_content: true,
+                            // 중첩 표의 한 행 — 공백 아닌 글자가 있는 행만 내용으로
+                            // 인정(격자만 그려지는 빈 기입란 행은 거짓 — 위 주석).
+                            has_content: row_has_glyph.get(ri).copied().unwrap_or(true),
                         });
                         // [B안] 중첩행 유닛: 문단 자체는 seg 로 시작하므로 첫 행만 대응.
                         unit_seg_ids.push(if ri == 0 && !p.line_segs.is_empty() {
