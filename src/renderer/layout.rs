@@ -9,7 +9,9 @@ use super::float_placement::{
 };
 use super::font_metrics_data;
 use super::height_cursor::HeightCursor;
-use super::height_measurer::{fit_measured_table_to_declared_height, MeasuredTable};
+use super::height_measurer::{
+    fit_measured_table_to_declared_height, stored_lineseg_declares_table_split, MeasuredTable,
+};
 use super::page_layout::{LayoutRect, PageLayoutInfo};
 use super::pagination::{
     ColumnContent, EndnoteParaSource, FootnoteRef, FootnoteSource, PageContent, PageItem,
@@ -153,6 +155,38 @@ fn square_wrap_first_narrow_line_vpos_px(
         return None;
     }
     Some(hwpunit_to_px(narrow_vpos - base_vpos, dpi))
+}
+
+/// [통합검사 2026-08-30] typeset.rs pushdown `stored_object_gap` 캡의 렌더 축 대칭 증거.
+///
+/// 비-TAC 자리차지(TopAndBottom, vert=Para) 그림/도형 호스트 문단에서, 저장 lineseg 로
+/// (호스트 줄 extent, 호스트 뒤 개체 gap) 을 px 로 계산한다. hwpx 계열은 개체 공간이
+/// 호스트 문단 **뒤** gap(다음 문단 vpos − 호스트 줄 끝)에 인코딩되고, 한글은 빈 호스트
+/// 줄을 개체 밴드에 흡수해 총 전진이 (다음 vpos − 호스트 vpos) 뿐이다 — rhwp 가 종전처럼
+/// 개체 높이 + 호스트 줄 pitch 를 전진하면 개체당 빈 줄 하나(~20px)씩 부푼다(통합검사
+/// 매뉴얼 +2쪽의 단일 뿌리, 5곳 실측 — 오차 = 빈 줄 pitch).
+///
+/// 반환 축은 typeset 캡과 정확히 같아야 조판=렌더가 맞는다:
+/// host_extent = last.vertical_pos + line_height + line_spacing − first.vertical_pos,
+/// gap = next.vertical_pos − first.vertical_pos − host_extent.
+/// 다음 문단 첫 줄이 저장 좌표상 같은 쪽에서 호스트 줄 끝보다 아래(양(+) gap)일 때만
+/// Some — 쪽 경계 걸침(vpos 리셋)·증거 없음은 None 으로 종전 동작 유지.
+fn stored_pushdown_object_gap_px(
+    para: &Paragraph,
+    next_para: Option<&Paragraph>,
+    dpi: f64,
+) -> Option<(f64, f64)> {
+    let hs = para.line_segs.first()?;
+    let he = para.line_segs.last()?;
+    let ns = next_para?.line_segs.first()?;
+    if ns.vertical_pos <= he.vertical_pos + he.line_height {
+        return None;
+    }
+    let host_extent = (he.vertical_pos + he.line_height + he.line_spacing) - hs.vertical_pos;
+    Some((
+        hwpunit_to_px(host_extent, dpi),
+        hwpunit_to_px(ns.vertical_pos - hs.vertical_pos - host_extent, dpi),
+    ))
 }
 
 fn table_contains_receipt_title(table: &crate::model::table::Table) -> bool {
@@ -5870,7 +5904,8 @@ impl LayoutEngine {
                 is_continuation,
                 start_cut,
                 end_cut,
-                is_block_split,
+                start_cut_is_block,
+                end_cut_is_block,
             } => {
                 y_offset = self.layout_partial_table_item(
                     tree,
@@ -5883,7 +5918,8 @@ impl LayoutEngine {
                     *is_continuation,
                     start_cut,
                     end_cut,
-                    *is_block_split,
+                    *start_cut_is_block,
+                    *end_cut_is_block,
                     &ctx,
                     y_offset,
                 );
@@ -6030,8 +6066,45 @@ impl LayoutEngine {
             let raw_mt = measured_tables
                 .iter()
                 .find(|mt| mt.para_index == para_index && mt.control_index == control_index);
+            // [이식형 2026-08-31] 저장-분할 증거 게이트의 **렌더 축 미러**.
+            // typeset.rs `format_table` 의 압축(fit-down) 차단과 반드시 같은 술어·같은 축이어야
+            // 한다 — 한쪽만 막으면 조판이 예약한 높이와 렌더가 그리는 행 높이가 어긋나
+            // 잘림(LAYOUT_OVERFLOW)이 난다. (선례: `stored_pushdown_object_gap_px` 의
+            // typeset/layout 미러.) 술어 정본: `stored_lineseg_declares_table_split`.
             let fitted_visible_mt = if is_current_visible_para_float {
-                raw_mt.map(|measured| fit_measured_table_to_declared_height(measured, t, self.dpi))
+                let declared_split_by_stored = stored_lineseg_declares_table_split(
+                    para,
+                    paragraphs.get(para_index + 1),
+                    t,
+                );
+                raw_mt.map(|measured| {
+                    let fitted = fit_measured_table_to_declared_height(measured, t, self.dpi);
+                    let shrunk = fitted.row_heights.iter().sum::<f64>()
+                        < measured.row_heights.iter().sum::<f64>() - 0.01;
+                    // typeset 과 **같은 두 조건**: 저장이 분할을 증언 + 컷/측정 행높이 일치.
+                    let cut_consistent =
+                        self.cut_rows_match_measured(t, &measured.row_heights, styles);
+                    let block_shrink = shrunk && declared_split_by_stored && cut_consistent;
+                    if std::env::var("RHWP_DIAG_FITDOWN").is_ok() && shrunk {
+                        eprintln!(
+                            "DIAG_FITDOWN[layout] pi={} ci={} mt_sum={:.1} fitted_sum={:.1} \
+                             declared={} stored_split={} cut_consistent={} blocked={}",
+                            para_index,
+                            control_index,
+                            measured.row_heights.iter().sum::<f64>(),
+                            fitted.row_heights.iter().sum::<f64>(),
+                            t.common.height,
+                            declared_split_by_stored,
+                            cut_consistent,
+                            block_shrink,
+                        );
+                    }
+                    if block_shrink {
+                        measured.clone()
+                    } else {
+                        fitted
+                    }
+                })
             } else {
                 None
             };
@@ -7162,7 +7235,8 @@ impl LayoutEngine {
         is_continuation: bool,
         start_cut: &[usize],
         end_cut: &[usize],
-        is_block_split: bool,
+        start_cut_is_block: bool,
+        end_cut_is_block: bool,
         ctx: &ColumnItemCtx,
         mut y_offset: f64,
     ) -> f64 {
@@ -7313,7 +7387,8 @@ impl LayoutEngine {
             is_continuation,
             start_cut,
             end_cut,
-            is_block_split,
+            start_cut_is_block,
+            end_cut_is_block,
             pt_margin_left,
             pt_margin_right,
             pt_mt,
@@ -8171,6 +8246,39 @@ impl LayoutEngine {
                                     result_y += line_advance;
                                 }
                             }
+                            // [통합검사 2026-08-30] typeset pushdown stored_object_gap 캡의
+                            // 렌더 축 대칭. 조판은 저장 vpos 증거(호스트 문단→다음 문단
+                            // gap, 같은 쪽·양수)가 있으면 개체 가산 누계를 그 gap 으로
+                            // 상한해 쪽수를 한글과 맞췄다(통합검사 40→38). 렌더가
+                            // 종전대로 그림 높이 + 호스트 줄 pitch(위 #683 가산 포함)를
+                            // 전진하면 같은 쪽 본문이 조판보다 개체당 한 줄(~20px)씩
+                            // 내려가 쪽 하단이 잘린다(42문서 넘침 게이트 악화 4의 병).
+                            // 같은 증거·같은 축으로 result_y 를
+                            // 호스트 시작 + host_extent + gap 으로 상한한다.
+                            // 증거 없음·앞-gap 형(#1079)·쪽 경계 걸침·pr-149 형(저장
+                            // gap 이 그림+한 줄을 이미 포함)은 비초과/조건 불성립으로
+                            // 종전과 동일.
+                            if matches!(
+                                pic.common.text_wrap,
+                                crate::model::shape::TextWrap::TopAndBottom
+                            ) && matches!(
+                                pic.common.vert_rel_to,
+                                crate::model::shape::VertRelTo::Para
+                            ) {
+                                if let Some((host_extent_px, gap_px)) =
+                                    stored_pushdown_object_gap_px(
+                                        para,
+                                        paragraphs.get(para_index + 1),
+                                        self.dpi,
+                                    )
+                                {
+                                    const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
+                                    let stored_total_y = para_base_y + host_extent_px + gap_px;
+                                    if result_y > stored_total_y + PUSHDOWN_GAP_TOL_PX {
+                                        result_y = stored_total_y;
+                                    }
+                                }
+                            }
                             // Square wrap + Para-relative: 그림 높이로 column y를 밀지 않는다.
                             // 텍스트는 그림 옆에 segment_width로 제어되어 흐르므로
                             // 후속 문단은 앵커 단락 직후(shape item y_offset)부터 시작해야 한다.
@@ -8335,6 +8443,22 @@ impl LayoutEngine {
                         let advance = shape_h + margin_bottom;
                         if y_offset + advance > result_y {
                             result_y = y_offset + advance;
+                        }
+                        // [통합검사 2026-08-30] Picture 경로와 동일한 stored gap 상한
+                        // (typeset pushdown 캡의 렌더 축 대칭 — Shape 도 typeset
+                        // pushdown 의 대상이라 같이 맞춰야 조판=렌더가 유지된다).
+                        if let Some((host_extent_px, gap_px)) = stored_pushdown_object_gap_px(
+                            para,
+                            paragraphs.get(para_index + 1),
+                            self.dpi,
+                        ) {
+                            const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
+                            let shape_para_start =
+                                para_start_y.get(&para_index).copied().unwrap_or(y_offset);
+                            let stored_total_y = shape_para_start + host_extent_px + gap_px;
+                            if result_y > stored_total_y + PUSHDOWN_GAP_TOL_PX {
+                                result_y = stored_total_y;
+                            }
                         }
                     }
                 }

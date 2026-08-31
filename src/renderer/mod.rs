@@ -853,6 +853,31 @@ pub(crate) fn para_has_no_stored_line_segs(p: &crate::model::paragraph::Paragrap
     p.line_segs.is_empty() || p.line_segs.iter().all(|s| s.tag & 0x8000_0000 != 0)
 }
 
+/// 셀 흐름이 **어디서 끝나는지 파일이 스스로 기록했는가** — 셀의 모든 문단이 실저장
+/// (비합성, `TAG_IMPLEMENTATION_PROPERTY` 미설정) LINE_SEG 를 하나라도 가지면 참.
+///
+/// 저장 LINE_SEG 흐름 extent = `max(vertical_pos + line_height)` 이고, 여기에는 **셀
+/// 마지막 줄 뒤 줄간격(space_below)이 들어 있지 않다.** 참이면 그 기록이 셀 높이의
+/// 권위이므로 마지막 줄의 trailing line_spacing 을 셀 높이에 얹지 않는다.
+///
+/// Task #874 #4 의 `cell_para_count > 1` **무조건** 예외를 증거 게이트로 좁힌 것이다.
+/// 실측(P-HIS `국가전략프로젝트_2017_P-HIS_계획서` sec1 pi=2093 참여연구원 표): 높이
+/// 결정 셀('전공 및 학위', 문단 2개)이 행마다 240hu(3.20px)씩 부풀어 행 10~19 합
+/// +26.67px → p.196 이 행 23 을 못 받고(부족 9.3px) 꼬리가 한 행 길어져 유령 쪽이 생겼다.
+/// 파일 축은 hu 단위로 닫힌다(꼬리 = 140 + 7행 14735 + 140 = 15015hu = 다음 문단 저장 y).
+///
+/// 세 번째 lane(`height_measurer` 의 `measured_cells` 상세 측정)은 이미 예외 없이
+/// `!is_cell_last_line` 이라 이 게이트가 참일 때 세 축이 같은 값으로 수렴한다.
+#[inline]
+pub(crate) fn cell_flow_end_is_file_attested(cell: &crate::model::table::Cell) -> bool {
+    !cell.paragraphs.is_empty()
+        && cell.paragraphs.iter().all(|p| {
+            p.line_segs.iter().any(|s| {
+                s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+            })
+        })
+}
+
 /// [#2287] 저장 LINE_SEG 없는 빈 anchor 문단의 TAC(글자처럼) 그림/도형 플로우
 /// 줄 메트릭 합성. 컨트롤 폭을 가용 폭에 greedy wrap 하여 줄별 (최대 높이, 0)
 /// 을 돌려준다.

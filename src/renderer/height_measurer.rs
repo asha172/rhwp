@@ -422,6 +422,50 @@ pub struct MeasuredTable {
     pub row_block_end: Vec<usize>,
 }
 
+/// [이식형 2026-08-31] 저장 lineseg 가 "아래한글이 이 표를 쪽 경계로 갈랐다"고 증언하는가.
+///
+/// 자리차지(TopAndBottom) 표의 **호스트 문단**과 **바로 다음 문단**의 비합성 저장 vpos 만 본다
+/// (셋 다 HWPUNIT — px 변환도 새 임계도 없다):
+/// 1. `host_vpos > 0` — 호스트가 쪽 상단이 아니라 흐름 중간에 앉아 있다.
+/// 2. `next_vpos < host_vpos` — 저장 vpos 는 한 쪽 안에서 단조 증가하므로, 되감김은
+///    두 문단 사이에 **쪽 경계**가 있다는 뜻이다.
+/// 3. `0 < next_vpos < 표 선언높이` — 다음 문단은 새 쪽 **상단이 아니고**(0 아님), 그렇다고
+///    표를 새 쪽 상단에 통째로 놓았을 때의 바닥(=선언높이)보다도 **위**다. 즉 새 쪽 상단을
+///    차지한 것은 다른 무엇이 아니라 **그 표의 꼬리**다 → 표가 쪽 경계에서 갈렸다.
+///
+/// 왜 필요한가: `fit_measured_table_to_declared_height` 의 압축(fit-down)은 측정 행합이
+/// 선언높이보다 큰 표를 선언높이로 눌러 쪽에 통째로 밀어넣는다. 파일이 "갈랐다"고 증언하는
+/// 표에까지 이걸 쓰면 아래한글이 두 쪽에 나눠 담은 표가 rhwp 에서는 한 쪽이 되어 그 뒤가
+/// 통째로 −1쪽이 된다 (이식형 가이드라인 sec2 pi=295 성능 표 실측: 측정 803.5px →
+/// 선언 634.7px, 비 0.790 으로 가드 하한 0.75 를 아슬아슬 통과해 21% 압축 → 여유 14.9px 로
+/// 통째 수용. 비압축이면 1030.8 > 876.8 로 아래한글처럼 갈린다. 파일 증언:
+/// host_vpos=15804HU, next_vpos=13794HU(=183.9px, 새 쪽 상단의 표 꼬리 아래), 선언=47601HU).
+/// ★임계를 움직이는 대신 증거 게이트만 세운다 — 가드 0.75/1.35 는 그대로다.
+pub fn stored_lineseg_declares_table_split(
+    para: &Paragraph,
+    next_para: Option<&Paragraph>,
+    table: &Table,
+) -> bool {
+    fn stored_first_vpos(p: &Paragraph) -> Option<i32> {
+        p.line_segs
+            .iter()
+            .find(|ls| {
+                ls.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+            })
+            .map(|ls| ls.vertical_pos)
+    }
+    if table.common.height == 0 {
+        return false;
+    }
+    let declared_h = table.common.height as i32;
+    let (Some(host_vpos), Some(next_vpos)) =
+        (stored_first_vpos(para), next_para.and_then(stored_first_vpos))
+    else {
+        return false;
+    };
+    host_vpos > 0 && next_vpos > 0 && next_vpos < host_vpos && next_vpos < declared_h
+}
+
 pub fn fit_measured_table_to_declared_height(
     measured: &MeasuredTable,
     table: &Table,
@@ -1265,6 +1309,9 @@ impl HeightMeasurer {
                 } else {
                     // 가로쓰기: spacing + line_height + line_spacing 합산
                     let cell_para_count = cell.paragraphs.len();
+                    // 파일이 셀 흐름의 끝을 스스로 기록했는가 (아래 trailing ls 게이트).
+                    let cell_flow_is_file_attested =
+                        crate::renderer::cell_flow_end_is_file_attested(cell);
                     cell.paragraphs
                         .iter()
                         .enumerate()
@@ -1449,8 +1496,11 @@ impl HeightMeasurer {
                                         let is_block_rowbreak =
                                             matches!(table.page_break, TablePageBreak::RowBreak)
                                                 && !table.common.treat_as_char;
-                                        let include_trailing_ls =
-                                            !is_cell_last_line || cell_para_count > 1;
+                                        // 파일이 이 셀의 흐름 끝을 기록해 뒀으면 그 기록이
+                                        // 권위다 — #874 의 무조건 예외를 증거 게이트로 좁힘
+                                        // (cell_flow_end_is_file_attested 주석 참조).
+                                        let include_trailing_ls = !is_cell_last_line
+                                            || (cell_para_count > 1 && !cell_flow_is_file_attested);
                                         let include_trailing_ls = include_trailing_ls
                                             && (!is_cell_last_line || !is_block_rowbreak);
                                         if include_trailing_ls {
@@ -1841,6 +1891,9 @@ impl HeightMeasurer {
                     }
                 } else {
                     let cell_para_count = cell.paragraphs.len();
+                    // 파일이 셀 흐름의 끝을 스스로 기록했는가 (아래 trailing ls 게이트).
+                    let cell_flow_is_file_attested =
+                        crate::renderer::cell_flow_end_is_file_attested(cell);
                     cell.paragraphs
                         .iter()
                         .enumerate()
@@ -2024,8 +2077,11 @@ impl HeightMeasurer {
                                         let is_block_rowbreak =
                                             matches!(table.page_break, TablePageBreak::RowBreak)
                                                 && !table.common.treat_as_char;
-                                        let include_trailing_ls =
-                                            !is_cell_last_line || cell_para_count > 1;
+                                        // 파일이 이 셀의 흐름 끝을 기록해 뒀으면 그 기록이
+                                        // 권위다 — #874 의 무조건 예외를 증거 게이트로 좁힘
+                                        // (cell_flow_end_is_file_attested 주석 참조).
+                                        let include_trailing_ls = !is_cell_last_line
+                                            || (cell_para_count > 1 && !cell_flow_is_file_attested);
                                         let include_trailing_ls = include_trailing_ls
                                             && (!is_cell_last_line || !is_block_rowbreak);
                                         if include_trailing_ls {

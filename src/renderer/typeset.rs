@@ -20,7 +20,9 @@ use crate::renderer::float_placement::{
     FloatLaneSet, FloatPlacementContext,
 };
 use crate::renderer::height_cursor::HeightCursor;
-use crate::renderer::height_measurer::{fit_measured_table_to_declared_height, MeasuredTable};
+use crate::renderer::height_measurer::{
+    fit_measured_table_to_declared_height, stored_lineseg_declares_table_split, MeasuredTable,
+};
 use crate::renderer::layout::{border_width_to_px, ENDNOTE_COLUMN_BOTTOM_BLEED_TOLERANCE_PX};
 use crate::renderer::page_layout::PageLayoutInfo;
 use crate::renderer::style_resolver::ResolvedStyleSet;
@@ -1481,6 +1483,39 @@ fn is_synthetic_line_seg(ls: &LineSeg) -> bool {
     ls.tag & 0x80000000 != 0
 }
 
+/// [P-HIS 배치A ① 2026-08-31] 이 표(중첩 자손 포함)의 어떤 셀에서 **한 문단 안**의
+/// 저장 lineseg 세로위치가 하강하는가 — "아래한글이 이 자리에서 쪽을 갈랐다"는 파일 증언.
+///
+/// 저장 vpos 는 한 쪽 안에서 단조 증가하므로, 한 문단이 이어지는 도중의 하강은 그 사이에
+/// **쪽 경계**가 있었다는 뜻이다. 새 임계값이 없다 — 정수 HWPUNIT 대소 비교 하나뿐이다.
+///
+/// ★문단 경계를 넘는 하강은 세지 않는다. 문단이 새로 시작할 때 저장 vpos 가 0 으로
+///   되돌아가는 인코딩이 흔해서(P-HIS sec1 전 셀 16,599개 실측: 문단 경계 포함 규칙은
+///   35셀/14표, 문단 내부 한정은 8셀/7표 — 오탐 27셀/7표. 예: pi=760 은 12셀 전부
+///   `1600→0` 같은 문단 재시작이라 경계 규칙에서만 걸린다), 경계를 세면 즉시 오발동한다.
+/// ★호스트 셀만 보면 안 된다 — pi=1921 상자의 증언은 depth4 중첩 셀(r3c1·r4c3)에 있고
+///   최상위 호스트 셀의 되감김은 0건이다. 그래서 깊이 무관 재귀로 훑는다.
+/// ★합성 seg(TAG_IMPLEMENTATION_PROPERTY)는 reflow 산물이라 저장 증언이 아니다 — 제외.
+fn stored_lineseg_rewinds_within_paragraph(table: &crate::model::table::Table) -> bool {
+    table.cells.iter().any(|cell| {
+        cell.paragraphs.iter().any(|p| {
+            let mut prev: Option<i32> = None;
+            for ls in p.line_segs.iter().filter(|ls| !is_synthetic_line_seg(ls)) {
+                if let Some(prev_pos) = prev {
+                    if ls.vertical_pos >= 0 && ls.vertical_pos < prev_pos {
+                        return true;
+                    }
+                }
+                prev = Some(ls.vertical_pos);
+            }
+            p.controls.iter().any(|c| match c {
+                Control::Table(nested) => stored_lineseg_rewinds_within_paragraph(nested),
+                _ => false,
+            })
+        })
+    })
+}
+
 /// [#2098] 쪽-하단 고정 틀(vert=쪽, valign=Bottom) 표의 빈 앵커 문단 — 저장 vpos=0 은
 /// 쪽 기준 절대배치 산물이라 흐름 리셋(새 쪽) 신호가 아니다 (opengov 결재문서 계열
 /// 36358528 pi8: 한글은 p1 하단 배치인데 리셋 오독으로 p2 단독 +1쪽). 앵커 배치는
@@ -1603,6 +1638,41 @@ fn saved_bounds_fit_at_flow_tail_with_tolerance(
 ) -> bool {
     let (top, bottom) = bounds;
     top + tolerance_px >= current_height && bottom <= available + 0.5
+}
+
+/// [분만 꼬리 2026-08-30] 저장 배치 연속 신호 → 각주 안전마진(보수 버퍼 40px) 면제액.
+///
+/// `seg` 의 **비합성** 저장 vpos 가 현재 흐름 높이와 사실상 같으면(±1px), 파일은
+/// "이 항목이 이 쪽 이 자리에 있다"고 증언한다. 각주 안전마진은 각주 실제 높이 위에
+/// 얹는 **보수 버퍼**일 뿐이라, 그 버퍼 때문에 저장이 증언한 항목을 다음 쪽으로 미는 것은
+/// 파일 증언과 정면으로 어긋난다 — 아래한글은 각주까지 같은 쪽 바닥에 두고도 수용한다.
+/// (분만 현지점검표 실측: 평문단 MOU 한 줄 부족 7.6px, tac 장비 표 부족 18.1px — 둘 다
+/// 마진 40px 미만이고, 마진만 면제하면 여유 32.4px·21.9px 로 아래한글과 같은 쪽에 안착.
+/// 표·행 높이 드리프트는 0.0px 로 무관.)
+///
+/// #1921(float 표의 `next_starts_new_page` 완화)·#1725(tail-before-reset)의 쌍대이며,
+/// **각주 실제 높이는 그대로 예약**하므로 겹침 위험은 버퍼 폭 안이다.
+/// ★쪽 원점이 0 이 아닌 문서(쪽 첫 항목 vpos>0)에서는 조건이 성립하지 않아 자동으로
+///   미발동한다 — 오탐 방향이 아니라 미발동 방향으로 보수적이다.
+fn stored_flow_continuity_footnote_waiver(
+    st: &TypesetState,
+    seg: Option<&LineSeg>,
+    dpi: f64,
+) -> f64 {
+    const STORED_FLOW_CONTINUITY_TOL_PX: f64 = 1.0;
+    if st.current_footnote_height <= 0.0 || st.footnote_safety_margin <= 0.0 {
+        return 0.0;
+    }
+    match seg {
+        Some(ls)
+            if !is_synthetic_line_seg(ls)
+                && (hwpunit_to_px(ls.vertical_pos, dpi) - st.current_height).abs()
+                    <= STORED_FLOW_CONTINUITY_TOL_PX =>
+        {
+            st.footnote_safety_margin
+        }
+        _ => 0.0,
+    }
 }
 
 fn saved_line_range_fits_body_tail(
@@ -4256,7 +4326,47 @@ impl TypesetEngine {
                                     }
                                     let applied_after =
                                         topbottom_cols.iter().map(|c| c.2).fold(0.0_f64, f64::max);
-                                    st.current_height += (applied_after - applied_before).max(0.0);
+                                    let mut inc = (applied_after - applied_before).max(0.0);
+                                    // [통합검사 2026-08-30] #1079 가드는 그림 공간이 호스트 문단
+                                    // **앞** gap 에 인코딩된 파일만 잡는다. hwpx 계열은 같은 공간을
+                                    // 호스트 문단 **뒤** gap(다음 문단 vpos − 호스트 줄 끝)에
+                                    // 인코딩하고, 한글은 빈 호스트 줄을 그림 밴드에 흡수해 총 전진이
+                                    // 그 gap 뿐이다 — rhwp 는 호스트 줄 pitch 를 별도로 더 전진해
+                                    // 개체당 빈 줄 하나(~20px)씩 부풀었다(통합검사 매뉴얼 +2쪽의
+                                    // 단일 뿌리, 5곳 실측 — 오차 = 빈 줄 pitch). 저장 vpos 증거가
+                                    // 있을 때만(같은 쪽, 양(+) gap) 개체 가산 누계를 그 gap 으로
+                                    // 상한한다. 앞-gap 형(#1079)·쪽 경계 걸침(vpos 리셋)·증거
+                                    // 없음은 조건 불성립으로 종전과 동일.
+                                    let stored_object_gap = {
+                                        let hs = para.line_segs.first();
+                                        let he = para.line_segs.last();
+                                        let ns = paragraphs
+                                            .get(para_idx + 1)
+                                            .and_then(|p| p.line_segs.first());
+                                        match (hs, he, ns) {
+                                            (Some(hs), Some(he), Some(ns))
+                                                if ns.vertical_pos
+                                                    > he.vertical_pos + he.line_height =>
+                                            {
+                                                let host_extent = (he.vertical_pos
+                                                    + he.line_height
+                                                    + he.line_spacing)
+                                                    - hs.vertical_pos;
+                                                Some(hwpunit_to_px(
+                                                    ns.vertical_pos - hs.vertical_pos - host_extent,
+                                                    self.dpi,
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(gap) = stored_object_gap {
+                                        let allowed = (gap - applied_before).max(0.0);
+                                        if inc > allowed + PUSHDOWN_GAP_TOL_PX {
+                                            inc = allowed;
+                                        }
+                                    }
+                                    st.current_height += inc;
                                 }
                             }
                         }
@@ -9372,7 +9482,8 @@ impl TypesetEngine {
                         is_continuation,
                         start_cut,
                         end_cut,
-                        is_block_split,
+                        start_cut_is_block,
+                        end_cut_is_block,
                     } => lookup_local(*para_index).map(|l| PageItem::PartialTable {
                         para_index: l + 1,
                         control_index: *control_index,
@@ -9381,7 +9492,8 @@ impl TypesetEngine {
                         is_continuation: *is_continuation,
                         start_cut: start_cut.clone(),
                         end_cut: end_cut.clone(),
-                        is_block_split: *is_block_split,
+                        start_cut_is_block: *start_cut_is_block,
+                        end_cut_is_block: *end_cut_is_block,
                     }),
                     PageItem::Shape {
                         para_index,
@@ -11360,8 +11472,18 @@ impl TypesetEngine {
         } else {
             0.0
         };
-        let available =
-            (st.available_height() - safety + footnote_margin_addback + tail_overflow).max(0.0);
+        // [분만 꼬리 2026-08-30] 저장 배치 연속 신호로 각주 안전마진 면제 (평문단 경로).
+        // 규칙 정본: `stored_flow_continuity_footnote_waiver`. 문단의 **첫 비합성**
+        // 저장 lineseg 가 이 문단의 흐름 시작점이다.
+        let footnote_margin_waiver = stored_flow_continuity_footnote_waiver(
+            st,
+            para.line_segs.iter().find(|ls| !is_synthetic_line_seg(ls)),
+            self.dpi,
+        );
+        let available = (st.available_height() - safety
+            + footnote_margin_addback.max(footnote_margin_waiver)
+            + tail_overflow)
+            .max(0.0);
 
         // [Task #1686] RowBreak 표 조각 뒤에 남는 빈 guide 문단 흡수.
         // pr-1674처럼 표 셀 내부 vpos reset으로 페이지가 갈린 뒤, 뒤따르는 빈 문단들이
@@ -12046,6 +12168,24 @@ impl TypesetEngine {
         // 선언보다 작아도 표 선언높이를 유지한다 (80168 pi=419 행 걷기 151.1 = 선언,
         // 콘텐츠 143.5 사용 시 페이지 끝 razor -1쪽). fit 자체의 0.75~1.35 가드(#1510)
         // 가 과대 압축/팽창을 차단한다.
+        // [이식형 2026-08-31] 저장-분할 증거 게이트 — 파일이 "아래한글은 이 표를 쪽 경계로
+        // 갈랐다"고 증언하면 압축(fit-down)을 금지한다. ★layout.rs 의 같은 압축 호출
+        // (`layout_table_control_block`)에 **같은 술어를 같은 축으로** 걸어야 조판=렌더가
+        // 맞는다(한쪽만 막으면 행 높이가 어긋나 LAYOUT_OVERFLOW).
+        //
+        // ★두 번째 조건(컷-측정 일관성)이 붙는 이유: 압축을 막아 분할을 열어 주는 것은
+        //   **그 분할 경계를 일관되게 계산할 수 있을 때만** 안전하다. 컷 산식과 측정 산식이
+        //   어긋난 표(통합검사 sec0 pi=934: 행마다 12.5 vs 14.4, 합 896.6 vs 917.1 = 20.5px)
+        //   에서는 조판이 "들어간다"고 판정한 자리에 렌더가 더 큰 행을 그려 괘선이 쪽 밖으로
+        //   잘린다. 이식형 sec2 pi=295 는 12행 전부 완전 일치(0.0px)라 안전하다.
+        let declared_split_by_stored = stored_lineseg_declares_table_split(para, next_para, table);
+        let split_cut_is_consistent = |measured: &MeasuredTable| {
+            // 컷 엔진 구성은 `scan_block_table_split_rows` 와 동일해야 한다(같은 답이 나오도록).
+            let layout_engine = crate::renderer::layout::LayoutEngine::new(self.dpi);
+            layout_engine.set_hwp3_variant(self.is_hwp3_variant.get());
+            layout_engine.set_hwpx_source(self.is_hwpx_source.get());
+            layout_engine.cut_rows_match_measured(table, &measured.row_heights, styles)
+        };
         let fitted_visible_mt = if is_para_topbottom_float(&table.common) {
             mt.map(|measured| {
                 let fitted = fit_measured_table_to_declared_height(measured, table, self.dpi);
@@ -12054,7 +12194,27 @@ impl TypesetEngine {
                 // 당겨져 pi16 -1쪽. 압축(fit-down)은 종전대로 비공백 텍스트 앵커 한정.
                 let shrunk = fitted.row_heights.iter().sum::<f64>()
                     < measured.row_heights.iter().sum::<f64>() - 0.01;
-                if shrunk && !para_has_non_whitespace_text(para) {
+                let split_evidence = shrunk
+                    && para_has_non_whitespace_text(para)
+                    && declared_split_by_stored
+                    && split_cut_is_consistent(measured);
+                let block_shrink = shrunk && (!para_has_non_whitespace_text(para) || split_evidence);
+                if std::env::var("RHWP_DIAG_FITDOWN").is_ok() && shrunk {
+                    eprintln!(
+                        "DIAG_FITDOWN[typeset] pi={} ci={} mt_sum={:.1} fitted_sum={:.1} \
+                         declared={} stored_split={} cut_consistent={} split_evidence={} blocked={}",
+                        para_idx,
+                        ctrl_idx,
+                        measured.row_heights.iter().sum::<f64>(),
+                        fitted.row_heights.iter().sum::<f64>(),
+                        table.common.height,
+                        declared_split_by_stored,
+                        split_cut_is_consistent(measured),
+                        split_evidence,
+                        block_shrink,
+                    );
+                }
+                if block_shrink {
                     measured.clone()
                 } else {
                     fitted
@@ -12543,25 +12703,36 @@ impl TypesetEngine {
         } else {
             fmt.total_height
         };
-        let saved_single_tac_bottom_fits = if has_tac && tac_count <= 1 {
-            para.controls
-                .iter()
-                .find_map(|ctrl| match ctrl {
-                    Control::Table(table) if self.is_effective_tac_table(para, table, &fmt) => {
-                        Some(self.tac_table_line_index(para, table, &fmt).unwrap_or(0))
-                    }
-                    _ => None,
-                })
-                .and_then(|line_idx| para.line_segs.get(line_idx))
-                .and_then(|seg| {
-                    line_seg_visible_bounds_px(seg, st.vpos_page_base.unwrap_or(0), self.dpi)
-                })
-                .is_some_and(|bounds| {
-                    saved_bounds_fit_at_flow_tail(bounds, st.current_height, st.available_height())
-                })
+        // [분만 꼬리 2026-08-30] 저장 배치 연속 신호로 각주 안전마진 면제 (tac 표 pre-flush
+        // 경로). 규칙 정본: `stored_flow_continuity_footnote_waiver` — 평문단 경로와 같은
+        // 증거·같은 면제액이며, 기준 lineseg 만 "표가 앉은 줄"(tac_table_line_index)로 바뀐다.
+        // 분만 현지점검표 pi=104(외래 세트 장비 표) 실측: 저장 vpos 30216HU=402.88px 가
+        // 현재 흐름 402.9px 와 0.02px 일치인데, 각주 1개(19.4px) 위의 보수 버퍼 40px 가
+        // 표를 다음 쪽으로 밀어 아래한글 한 쪽이 rhwp 두 쪽으로 갈렸다.
+        let tac_fit_seg_idx = if has_tac && tac_count <= 1 {
+            para.controls.iter().find_map(|ctrl| match ctrl {
+                Control::Table(table) if self.is_effective_tac_table(para, table, &fmt) => {
+                    Some(self.tac_table_line_index(para, table, &fmt).unwrap_or(0))
+                }
+                _ => None,
+            })
         } else {
-            false
+            None
         };
+        let tac_footnote_margin_waiver = stored_flow_continuity_footnote_waiver(
+            st,
+            tac_fit_seg_idx.and_then(|line_idx| para.line_segs.get(line_idx)),
+            self.dpi,
+        );
+        let tac_available = st.available_height() + tac_footnote_margin_waiver;
+        let saved_single_tac_bottom_fits = tac_fit_seg_idx
+            .and_then(|line_idx| para.line_segs.get(line_idx))
+            .and_then(|seg| {
+                line_seg_visible_bounds_px(seg, st.vpos_page_base.unwrap_or(0), self.dpi)
+            })
+            .is_some_and(|bounds| {
+                saved_bounds_fit_at_flow_tail(bounds, st.current_height, tac_available)
+            });
 
         // [#2311] 단일 TAC 표가 후행 줄(ctrl 1:1 lineseg, vpos==0 저장 리셋)에 있고
         // 선행 줄이 전부 TAC 그림/도형이면, 표는 아래 #1152 intra-para reset 가드가
@@ -12598,7 +12769,27 @@ impl TypesetEngine {
         let height_for_fit = pre_reset_height_for_fit.unwrap_or(height_for_fit);
 
         // 넘치면 flush (단일 TAC 표만)
-        if st.current_height + height_for_fit > st.available_height()
+        let pre_flush_overflows = st.current_height + height_for_fit > tac_available;
+        if std::env::var("RHWP_DIAG_TACFIT").is_ok() && has_tac && tac_count <= 1 {
+            eprintln!(
+                "DIAG_TACFIT_PRE pi={} cur_h={:.1} h_fit={:.1} avail={:.1} waiver={:.1} fn_h={:.1} \
+                 seg_idx={:?} seg_vpos={:?} saved_fits={} overflow={} page={}",
+                para_idx,
+                st.current_height,
+                height_for_fit,
+                tac_available,
+                tac_footnote_margin_waiver,
+                st.current_footnote_height,
+                tac_fit_seg_idx,
+                tac_fit_seg_idx
+                    .and_then(|i| para.line_segs.get(i))
+                    .map(|s| s.vertical_pos),
+                saved_single_tac_bottom_fits,
+                pre_flush_overflows,
+                st.pages.len(),
+            );
+        }
+        if pre_flush_overflows
             && !st.current_items.is_empty()
             && has_tac
             && tac_count <= 1
@@ -12652,6 +12843,26 @@ impl TypesetEngine {
                 && w[1].vertical_pos <= 0
                 && w[0].vertical_pos > 5000
         });
+        // [연구개발계획서 2026-08-31] 흐름 표(TAC)와 자리차지 float 표가 **한 문단에 섞이면**
+        // v_off 오름차순 정렬을 끈다 — #2287 의 "리셋이 있으면 정렬 끄기"와 같은 축의
+        // 일반화다.
+        //
+        // 정렬(#986/#1088)의 전제는 "빈 host 의 para-relative float 표는 out-of-flow 라
+        // 배열 순서가 시각 순서와 다를 수 있다"이다. **TAC 표는 in-flow** 라 자기 v_off 가
+        // 없고 정렬 키가 0 이 되는데, 그러면 v_off 가 양수인 float 보다 **무조건 앞으로**
+        // 끌려온다. 문서 배열 순서(=흐름 순서)가 뒤집히면 TAC 표가 float 보다 먼저 흐름을
+        // 소비해 후속 float 의 fit 판정이 저장 배치와 어긋난다.
+        //
+        // 실측(연구개발계획서 sec0 pi=186): 배열 [float 118행 표(v_off 3080), TAC 1×1 상자] 인데
+        // 정렬이 [TAC, float] 로 뒤집어 TAC 가 63.3px 를 먼저 먹고 흐름이 35.7 → 104.3px 로
+        // 내려간다. 그러면 저장이 증언하는 표 상단(63.5px)과 흐름이 40.8px 어긋나
+        // 선언-이월 가드의 저장 증거(±16px)가 기각되고, 제목만 남은 유령 쪽이 생긴다
+        // (rhwp p.32 = '3-3. 추진 일정' 3줄뿐). 저장 lineseg 는 배열 순서를 증언한다 —
+        // ls[0] 2680HU(=float 앵커 줄) → ls[1] 44447HU(=TAC 상자 줄, 표 꼬리 아래).
+        let has_tac_float_mix = has_tac
+            && para.controls.iter().any(
+                |c| matches!(c, Control::Table(t) if is_para_topbottom_float(&t.common)),
+            );
         let should_sort_para_float_tables = !para_has_non_whitespace_text(para)
             && !has_negative_para_float
             && !has_mid_para_vpos_reset;
@@ -12673,12 +12884,20 @@ impl TypesetEngine {
             }
         };
         let mut ctrl_order: Vec<usize> = (0..para.controls.len()).collect();
-        ctrl_order.sort_by_key(|&i| {
-            (
-                float_table_voffset(&para.controls[i]),
-                table_flow_tiebreak(&para.controls[i]),
-            )
-        });
+        // [연구개발계획서 2026-08-31] 혼재형은 **정렬을 통째로 건너뛴다**(배열=저장 순서 보존).
+        // ★`should_sort_para_float_tables` 를 끄는 것만으로는 부족하다 — v_off 키가 전부 0 이
+        //   되면 남은 `table_flow_tiebreak`(비-TAC 0 < TAC 1)가 순서를 다시 뒤집는다
+        //   (FHIR sec0 pi=52 실측: [TAC(v_off 0), float(v_off 18397)] 배열이 [float, TAC] 로
+        //   뒤집혀 pi 53~57 이 13쪽 → 20쪽으로 밀리고 총쪽수 47→48). 두 키를 함께 무력화해야
+        //   한다. `sort_by_key` 는 안정정렬이므로 건너뛰기 = 배열 순서.
+        if !has_tac_float_mix {
+            ctrl_order.sort_by_key(|&i| {
+                (
+                    float_table_voffset(&para.controls[i]),
+                    table_flow_tiebreak(&para.controls[i]),
+                )
+            });
+        }
         // is_first_table/is_last_table 는 배열순서가 아닌 "놓이는 순서(ctrl_order)"
         // 기준으로 잡아, pre/post 텍스트와 spacing 이 실제 배치 첫/마지막 표에 붙도록 한다.
         let first_placed_table = ctrl_order
@@ -13245,6 +13464,19 @@ impl TypesetEngine {
         if intra_para_reset && !st.current_items.is_empty() {
             st.advance_column_or_new_page();
         }
+        // [연구개발계획서 2026-08-31] TAC 표 하나가 **자리차지(TopAndBottom) float 표와 같은
+        // 호스트**에 앉은 혼재형의 저장-줄 높이. 정렬 가드(`has_tac_float_mix`)와 **같은 형상**
+        // 을 본다 — 그 형상에서만 문단 줄이 "float 앵커 줄 + TAC 줄"로 나뉘기 때문이다.
+        // 저장 lineseg 가 없는 문서(#2319 기계생성 계열)와 표가 하나뿐인 호스트는 미해당.
+        let single_tac_stored_line_height = (tac_count == 1
+            && para.line_segs.len() >= 2
+            && para.controls.iter().any(
+                |c| matches!(c, Control::Table(t) if is_para_topbottom_float(&t.common)),
+            ))
+        .then(|| para.line_segs.get(tac_seg_idx))
+        .flatten()
+        .filter(|seg| !is_synthetic_line_seg(seg) && seg.line_height > 0)
+        .map(|seg| hwpunit_to_px(seg.line_height, self.dpi));
         // 다중 TAC 표: LINE_SEG 기반 개별 높이 계산
         let table_height = if tac_count > 1 {
             // [#2322] 마지막 TAC 판정은 개수 기반(prior_tac) — tac_seg_idx 는
@@ -13261,6 +13493,14 @@ impl TypesetEngine {
                     }
                 })
                 .unwrap_or(ft.total_height)
+        } else if let Some(stored_seg_h) = single_tac_stored_line_height {
+            // [연구개발계획서 2026-08-31] TAC 표 하나가 **자리차지 float 표와 같은 호스트**에
+            // 앉은 혼재형: 문단 전체 height_for_fit 은 float 앵커 줄까지 포함하므로 TAC 표가
+            // 자기 것이 아닌 줄까지 흐름에 계상한다. 저장 lineseg 가 줄마다 따로 있으므로
+            // **자기 줄만** 계상한다 (tac_count>1 의 LINE_SEG 기반 계산과 같은 축).
+            // 실측(sec0 pi=186): fmt.height_for_fit 63.3px vs 저장 줄 2133HU=28.4px —
+            // 35px 과다 계상이 후속 문단·상자를 한 쪽 더 밀어냈다.
+            stored_seg_h
         } else if tac_table_line_idx == Some(0) && fmt.line_heights.len() > 1 {
             // PR #1088 follow-up: hwp-multi-001 pi=46 처럼 TAC 표가 문단의
             // 첫 줄이고 뒤따르는 제목 줄이 같은 문단의 line1(vpos reset)로
@@ -13299,7 +13539,15 @@ impl TypesetEngine {
         };
 
         // TAC 표는 분할하지 않고 통째로 배치
-        let available = st.available_height();
+        // [분만 꼬리 2026-08-30] 저장 배치 연속 신호로 각주 안전마진 면제 (tac 표 본 fit
+        // 경로 — pre-flush 와 같은 증거·같은 면제액, 기준 lineseg 는 표가 앉은 줄).
+        // 규칙 정본: `stored_flow_continuity_footnote_waiver`.
+        let footnote_margin_waiver = stored_flow_continuity_footnote_waiver(
+            st,
+            para.line_segs.get(tac_seg_idx),
+            self.dpi,
+        );
+        let available = st.available_height() + footnote_margin_waiver;
         let current_column_has_only_overlay_shapes = st.current_height <= 0.5
             && st
                 .current_items
@@ -13317,6 +13565,24 @@ impl TypesetEngine {
             .is_some_and(|bounds| {
                 saved_bounds_fit_at_flow_tail(bounds, st.current_height, available)
             });
+        if std::env::var("RHWP_DIAG_TACFIT").is_ok() {
+            eprintln!(
+                "DIAG_TACFIT pi={} ci={} cur_h={:.1} tbl_h={:.1} avail={:.1} waiver={:.1} \
+                 fn_h={:.1} seg_idx={} seg_vpos={:?} saved_fits={} overflow={} page={}",
+                para_idx,
+                ctrl_idx,
+                st.current_height,
+                table_height,
+                available,
+                footnote_margin_waiver,
+                st.current_footnote_height,
+                tac_seg_idx,
+                para.line_segs.get(tac_seg_idx).map(|s| s.vertical_pos),
+                saved_tac_table_bottom_fits,
+                st.current_height + table_height > available,
+                st.pages.len(),
+            );
+        }
         if st.current_height + table_height > available
             && !fits_after_overlay_shapes
             && !saved_tac_table_bottom_fits
@@ -14079,6 +14345,28 @@ impl TypesetEngine {
                         band_fill = Some((res2, offsets));
                     }
                 }
+                // [분만 2026-08-30] 중첩 표 원자성 — 채택될 컷이 중첩 표 run 내부에서
+                // 멈췄고, 블록이 쪽 중간에서 시작했으며(다음 쪽으로 미룰 수 있음),
+                // 블록이 fresh 쪽을 넘지 않으면 분할을 기각하고 블록을 통이월한다.
+                // 아래한글은 셀 안 중첩 표를 쪽 경계에서 행 단위로 자르지 않는다
+                // (분만 개정사항 표 실측: 중첩 셀 628개 저장 lineseg 리셋 0 — rhwp 는
+                // r13 중첩 11행을 nr8 에서 갈라 p.9 잘린 sliver + 아래한글 대비 −1쪽,
+                // 아래한글은 r13~r14 블록 통째 + r15 단독 쪽). fresh 쪽도 넘는 극대형
+                // 블록은 종전 유닛 컷 유지(무한 밀기 방지).
+                let chosen_nested_split = band_fill
+                    .as_ref()
+                    .map(|(r2, _)| r2.split_inside_nested)
+                    .unwrap_or(res.split_inside_nested);
+                if chosen_nested_split && r > cursor_row && !genuinely_page_larger {
+                    if std::env::var("RHWP_DIAG_SCAN").is_ok() {
+                        eprintln!(
+                            "DIAG_SCAN NESTED_ATOMIC_DEFER block r={} b={}..{} block_h={:.1}",
+                            r, b_start, b_end, block_h
+                        );
+                    }
+                    end_row = r;
+                    break;
+                }
                 if can_intra_split
                     && ((!res.fully_consumed && allow_block_split) || band_fill.is_some())
                 {
@@ -14421,7 +14709,21 @@ impl TypesetEngine {
             }
             // [Task #713] sliver(orphan) 회피 — 페이지 시작 행이 아니면서
             // 너무 적게 들어가면 행 전체를 다음 페이지로 미룬다.
-            if r > cursor_row && res.consumed_height < MIN_TOP_KEEP_PX {
+            // [분만 2026-08-30] 중첩 표 원자성 — 컷이 중첩 표 run 내부에서 멈춘
+            // 행 분할도, 행이 쪽 중간에서 시작했고 fresh 쪽에 들어가면 통이월한다
+            // (블록 경로의 NESTED_ATOMIC_DEFER 와 동일 규칙, 근거 동일).
+            let nested_atomic_defer = res.split_inside_nested
+                && r > cursor_row
+                && row_total <= st.base_available_height();
+            if r > cursor_row
+                && (res.consumed_height < MIN_TOP_KEEP_PX || nested_atomic_defer)
+            {
+                if nested_atomic_defer && std::env::var("RHWP_DIAG_SCAN").is_ok() {
+                    eprintln!(
+                        "DIAG_SCAN NESTED_ATOMIC_DEFER row r={} row_total={:.1}",
+                        r, row_total
+                    );
+                }
                 end_row = r;
             } else {
                 // 분할 행의 행 총 높이(per-cell content+pad) 를 consumed 에 가산.
@@ -14929,7 +15231,16 @@ impl TypesetEngine {
             && table_total > declared_object_total + HWPX_ROWBREAK_SPLIT_ROW_OVERFLOW_TOLERANCE_PX
             && table_total <= available + HWPX_ROWBREAK_SPLIT_ROW_OVERFLOW_TOLERANCE_PX
             && st.current_height + declared_object_total
-                <= available + HWPX_ROWBREAK_SPLIT_ROW_OVERFLOW_TOLERANCE_PX;
+                <= available + HWPX_ROWBREAK_SPLIT_ROW_OVERFLOW_TOLERANCE_PX
+            // [P-HIS 배치A ① 2026-08-31] 파일이 "아래한글은 이 표를 갈랐다"고 스스로
+            // 증언하면 통짜 배치 경로를 쓰지 않는다. 이 경로는 저장 객체높이가 현재 쪽에
+            // 들어가면 표를 한 덩어리로 앉히는데, 아래한글이 실제로는 두 쪽에 나눠 담은
+            // 표에 이걸 쓰면 넘치는 만큼이 본문 밖에 그려져 **글자가 사라진다**
+            // (P-HIS sec1 pi=1921 "주요 연구성과" 상자 실측: 아래한글 2조각 862.9/293.6px,
+            // rhwp 는 통짜 953.9px + LAYOUT_OVERFLOW 430.7px 잘림).
+            // 증언 판정은 위 `stored_lineseg_rewinds_within_paragraph` 주석 참조 —
+            // 문단 **내부** 되감김만, 중첩 자손까지 재귀.
+            && !stored_lineseg_rewinds_within_paragraph(table);
 
         if let Some(declared_total) = declared_empty_para_float_total {
             // 빈 host 문단의 자리차지 RowBreak 표는 렌더러가 문서에 저장된 표 선언
@@ -15267,30 +15578,10 @@ impl TypesetEngine {
         // 같은 행의 row_span==1 셀 내용이 저장 행 높이를 RowBreak 허용 오차보다 크게
         // 초과하면, 저장 높이가 실제 셀 내용보다 작게 기록된 경우이므로 컷 높이를 쓴다.
         // 이 판정은 파일명/페이지가 아니라 표 셀 내용 높이와 저장 행 높이의 차이에 근거한다.
-        let cut_row_h: Vec<f64> = (0..row_count)
-            .map(|r| {
-                let has_single_row_cells = table
-                    .cells
-                    .iter()
-                    .any(|c| c.row as usize == r && c.row_span == 1);
-                let row_cut_h = if has_single_row_cells {
-                    layout_engine.row_cut_content_height(table, r, &[], &[], styles)
-                } else {
-                    0.0
-                };
-                let row_content_significantly_exceeds_stored = has_single_row_cells
-                    && row_cut_h
-                        > mt.row_heights[r] + HWPX_ROWBREAK_SPLIT_ROW_OVERFLOW_TOLERANCE_PX;
-                let allow_rowspan_content_height = row_content_significantly_exceeds_stored;
-                if rowspan_touched[r] && (!has_single_row_cells || !allow_rowspan_content_height) {
-                    mt.row_heights[r]
-                } else if has_single_row_cells {
-                    row_cut_h
-                } else {
-                    mt.row_heights[r]
-                }
-            })
-            .collect();
+        //
+        // ★산식 정본은 `LayoutEngine::cut_row_heights` 한 곳뿐이다 — 저장-분할 증거 게이트
+        //   (`cut_rows_match_measured`)가 같은 벌을 봐야 "컷이 렌더와 맞는가"가 의미를 갖는다.
+        let cut_row_h: Vec<f64> = layout_engine.cut_row_heights(table, &mt.row_heights, styles);
 
         // [Task #1046 Stage 1] 분할 표 cut 행높이 vs 렌더러 MeasuredTable 행높이 비교.
         if std::env::var("RHWP_TABLE_DRIFT").is_ok() {
@@ -15655,17 +15946,28 @@ impl TypesetEngine {
                 && !table.common.treat_as_char
                 && vert_offset_overhead > 0.0
                 && !para_has_non_whitespace_text(para);
+            // [P-HIS 2026-08-30] 표 셀 각주의 정답 축은 "앵커 줄의 쪽"이 아니라 "표가
+            // 끝나는 쪽"이다 — 렌더러는 표 배치 완료 직후 pages.last 에 전 각주를 일괄
+            // 등록하고, 아래한글도 동일함이 기하 실측으로 확정됐다(P-HIS 요약서 표:
+            // 각주 앵커 줄들이 첫 조각 p.10 에 실재하는데 p.10 은 852.4/895.8 만충으로
+            // 각주 0, 전부 표 마지막 쪽 p.12). 따라서 표 전체 각주를 선차감한
+            // table_available 은 첫 조각 예산으로 쓰지 않는다 — 첫/중간 조각은 신선
+            // 예산(#1937 을 첫 조각까지 확장), 각주 예약은 아래 "전량 소비 조각" 재스캔이
+            // 담당한다.
+            let fresh_table_available = (base_available
+                - st.current_zone_y_offset
+                - st.layout.pagination_tolerance_px)
+                .max(0.0);
             let page_avail = if is_continuation {
                 // [Task #1937] 연속 페이지는 신선 full-page 를 기준으로 한다(레퍼런스
                 // Paginator engine.rs:2502-2503 과 정합). table_available 은 표 *시작*
                 // 페이지에서 표 전체 각주(total_footnote)를 available 에서 차감한 값이라,
                 // 각주가 많은 큰 RowBreak 표(소상공인 중간보고서 pi=306: 22개 각주 820px →
                 // 시작 페이지 잔여 75.8px)가 연속 페이지마다 그 좁은 잔여를 그대로 물려받아
-                // 페이지당 ~1행으로 과분할된다(122행 → 188쪽). 표 각주는 첫 fragment fit
-                // 판정에서만 보수적으로 예약하고, 연속 페이지는 신선 본문 가용을 쓴다.
+                // 페이지당 ~1행으로 과분할된다(122행 → 188쪽). 표 각주는 표가 끝나는
+                // 조각의 재스캔이 예약하고, 연속 페이지는 신선 본문 가용을 쓴다.
                 // zone offset·border tolerance 는 유지.
-                (base_available - st.current_zone_y_offset - st.layout.pagination_tolerance_px)
-                    .max(0.0)
+                fresh_table_available
             } else if is_empty_host_column_float {
                 // out-of-flow float 은 para_start + v_off 에 배치된다(#986/#1088/#157).
                 // 같은 문단의 선행 in-flow inline(예: tac 캡션 표)이 current_height 를
@@ -15678,14 +15980,14 @@ impl TypesetEngine {
                 // 커져 무효가 된다(pr-1674 pi=27 ci=1: 새 페이지 cur_h=0 에서 stale
                 // para_start 583.8 차감 → 예산 −584px → 조기 분할 +1쪽). 참 para_start 는
                 // 현재 흐름 높이를 초과할 수 없으므로 current_height 로 상한한다.
-                (table_available
+                (fresh_table_available
                     - budget_para_start_height.min(st.current_height)
                     - caption_extra
                     - host_before_overhead
                     - vert_offset_overhead)
                     .max(0.0)
             } else {
-                (table_available
+                (fresh_table_available
                     - st.current_height
                     - caption_extra
                     - host_before_overhead
@@ -15827,119 +16129,76 @@ impl TypesetEngine {
                 end_row = cursor_row + 1;
             }
 
-            // [#2097] 첫 조각 각주 예약-컷 재정합 — 한글은 각주를 앵커 줄과 함께
-            // 움직이므로(인서트-인지 컷), 표 전체 각주 선-예약(available 차감)은
-            // 앵커가 첫 조각에 없을 때 컷 예산만 잠식한다 (2572521 p3: 예약
-            // 111.1px == 컷 부족분, 한글 p3 각주 없음 + 잔여 94.4px = 앵커
-            // 줄+각주 크기 실측 정합). 앵커 전부가 조각 밖이면 예약을 해제하되
-            // 첫 앵커 직전을 예산 상한으로 재스캔한다 (앵커 줄은 자기 각주와
-            // 함께 다음 조각으로 — 한글 규칙).
-            let table_fn_reserved = (total_footnote - st.current_footnote_height).max(0.0)
+            // [P-HIS 2026-08-30] 표 셀 각주 예약은 "표가 끝나는 조각"에서만 한다.
+            // 렌더러는 표 배치 완료 직후 그 쪽(pages.last)에 전 각주를 일괄 등록하고,
+            // 아래한글도 동일함이 기하 실측으로 확정됐다(P-HIS 요약서 표: 각주 앵커
+            // 줄들이 첫 조각 p.10 에 실재하는데 p.10 은 852.4/895.8 만충으로 각주 0,
+            // 전부 표 마지막 쪽 p.12). 구 #2097 앵커-기반 재정합(앵커가 조각 밖일
+            // 때만 첫 조각 예약 해제)은 축이 틀려 제거 — P-HIS 에서 앵커 6개가 첫
+            // 조각 안(113.9~610.2px)이라 발동 자체가 안 됐고, 정작 각주는 앵커 쪽이
+            // 아닌 표 끝 쪽에 그려졌다. 2572521 p3(한글 p3 각주 없음 + 잔여 94.4px)도
+            // 표-끝 모델과 정합한다.
+            //
+            // 전량 소비(=표가 이 쪽에서 끝남) 조각이면 각주+마진이 함께 들어가는지
+            // 검사하고, 안 들어가면 예약분을 뺀 예산으로 재스캔해 꼬리를 다음 쪽으로
+            // 보낸다 — 다음 쪽에서 같은 규칙이 다시 적용되므로 각주는 표가 끝나는
+            // 쪽에서 반드시 예약된다.
+            let fn_reserve_at_end = (total_footnote - st.current_footnote_height).max(0.0)
                 + if st.current_footnote_height <= 0.0 {
                     fn_margin
                 } else {
                     0.0
                 };
-            let is_split_fragment = end_row < row_count || split_end_limit > 0.0;
-            if table_fn_reserved > 0.5
-                && !is_continuation
-                && cursor_row == 0
-                && start_cut.is_empty()
-                && is_split_fragment
+            if fn_reserve_at_end > 0.5
+                && end_row >= row_count
+                && split_end_limit == 0.0
+                && consumed + fn_reserve_at_end > avail_for_rows + 0.5
             {
-                let mut anchor_offsets: Vec<f64> = Vec::new();
-                let mut anchor_unresolved = false;
-                for cell in &table.cells {
-                    for (cp_idx, cp) in cell.paragraphs.iter().enumerate() {
-                        if !cp
-                            .controls
-                            .iter()
-                            .any(|c| matches!(c, Control::Footnote(_)))
-                        {
-                            continue;
-                        }
-                        let row = (cell.row as usize).min(row_count.saturating_sub(1));
-                        let row_prefix: f64 = (0..row).map(|x| cut_row_h[x] + cs).sum();
-                        match layout_engine.cell_para_unit_offset(cell, table, styles, cp_idx) {
-                            Some(off) => anchor_offsets.push(row_prefix + off),
-                            None => anchor_unresolved = true,
-                        }
-                    }
+                let reduced = (avail_for_rows - fn_reserve_at_end).max(0.0);
+                let rescan = self.scan_block_table_split_rows(
+                    st,
+                    &layout_engine,
+                    mt,
+                    table,
+                    styles,
+                    &cut_row_h,
+                    &rowspan_touched,
+                    &start_cut,
+                    BlockRowScanVars {
+                        cursor_row,
+                        row_count,
+                        cs,
+                        can_intra_split,
+                        is_continuation,
+                        avail_for_rows: reduced,
+                        header_overhead,
+                        landscape_rowbreak_bleed,
+                        landscape_whole_row_tolerance,
+                        landscape_short_row_tolerance,
+                        landscape_short_row_max_height,
+                        rowbreak_split_row_overflow_tolerance,
+                    },
+                    BlockTableRowScan {
+                        consumed: 0.0,
+                        end_row: cursor_row,
+                        split_block_start: None,
+                        split_end_cut: Vec::new(),
+                        split_end_limit: 0.0,
+                    },
+                );
+                if std::env::var("RHWP_DIAG_SCAN").is_ok() {
+                    eprintln!(
+                        "DIAG_SCAN FN_END_RESERVE pi={} consumed {:.1} -> {:.1} reserve={:.1} avail={:.1}",
+                        para_idx, consumed, rescan.consumed, fn_reserve_at_end, avail_for_rows,
+                    );
                 }
-                let min_anchor = anchor_offsets.iter().copied().fold(f64::INFINITY, f64::min);
-                let all_beyond = !anchor_unresolved
-                    && !anchor_offsets.is_empty()
-                    && min_anchor >= consumed - 0.5;
-                if all_beyond {
-                    let pad = if mt.allows_row_break_split() {
-                        layout_engine.row_remaining_visible_padding_height(
-                            table,
-                            cursor_row,
-                            &[],
-                            styles,
-                        )
-                    } else {
-                        mt.max_padding_for_row(cursor_row)
-                    };
-                    let avail_refit =
-                        (avail_for_rows + table_fn_reserved).min(min_anchor + pad + 0.1);
-                    if avail_refit > avail_for_rows + 0.5 {
-                        let refit = self.scan_block_table_split_rows(
-                            st,
-                            &layout_engine,
-                            mt,
-                            table,
-                            styles,
-                            &cut_row_h,
-                            &rowspan_touched,
-                            &start_cut,
-                            BlockRowScanVars {
-                                cursor_row,
-                                row_count,
-                                cs,
-                                can_intra_split,
-                                is_continuation,
-                                avail_for_rows: avail_refit,
-                                header_overhead,
-                                landscape_rowbreak_bleed,
-                                landscape_whole_row_tolerance,
-                                landscape_short_row_tolerance,
-                                landscape_short_row_max_height,
-                                rowbreak_split_row_overflow_tolerance,
-                            },
-                            BlockTableRowScan {
-                                consumed: 0.0,
-                                end_row: cursor_row,
-                                split_block_start: None,
-                                split_end_cut: Vec::new(),
-                                split_end_limit: 0.0,
-                            },
-                        );
-                        // 재스캔 조각도 앵커 미포함일 때만 채택 (상한이 보증하나
-                        // squeeze 허용치로 소폭 넘을 수 있어 재확인).
-                        if refit.consumed > consumed + 0.5
-                            && refit.consumed <= min_anchor + pad + 0.5
-                        {
-                            if std::env::var("RHWP_DIAG_SCAN").is_ok() {
-                                eprintln!(
-                                    "DIAG_SCAN FN_REFIT pi={} consumed {:.1} -> {:.1} reserved={:.1} min_anchor={:.1}",
-                                    para_idx,
-                                    consumed,
-                                    refit.consumed,
-                                    table_fn_reserved,
-                                    min_anchor
-                                );
-                            }
-                            consumed = refit.consumed;
-                            end_row = refit.end_row;
-                            split_block_start = refit.split_block_start;
-                            split_end_cut = refit.split_end_cut;
-                            split_end_limit = refit.split_end_limit;
-                            if end_row <= cursor_row {
-                                end_row = cursor_row + 1;
-                            }
-                        }
-                    }
+                consumed = rescan.consumed;
+                end_row = rescan.end_row;
+                split_block_start = rescan.split_block_start;
+                split_end_cut = rescan.split_end_cut;
+                split_end_limit = rescan.split_end_limit;
+                if end_row <= cursor_row {
+                    end_row = cursor_row + 1;
                 }
             }
 
@@ -16025,7 +16284,8 @@ impl TypesetEngine {
                         is_continuation,
                         start_cut: start_cut.clone(),
                         end_cut: Vec::new(),
-                        is_block_split: start_cut_is_block,
+                        start_cut_is_block,
+                        end_cut_is_block: false,
                     });
                     // 마지막 fragment: spacing_after만 포함 (Paginator engine.rs:1051 동일)
                     // host_line_spacing과 outer_bottom은 포함하지 않음
@@ -16044,8 +16304,11 @@ impl TypesetEngine {
                 is_continuation,
                 start_cut: start_cut.clone(),
                 end_cut: split_end_cut.clone(),
-                // [Task #1025] 이번 분할이 블록 분할이거나 start_cut 이 이미 블록 인덱스.
-                is_block_split: split_block_start.is_some() || start_cut_is_block,
+                // [Task #1025 / 분만 2026-08-30] 시작/끝 컷 서식은 독립 — 시작은
+                // 직전 조각이 남긴 start_cut 의 서식, 끝은 이번 분할의 블록 여부.
+                // (종전 OR 단일 플래그는 per-row 시작 컷을 블록 인덱스로 오해석시켰다.)
+                start_cut_is_block,
+                end_cut_is_block: split_block_start.is_some(),
             });
             // [#2238] 중간 fragment 가시높이 부기 — used_height(flush 시 current_height)
             // 표시용. advance 직후 current_height 가 리셋되므로 흐름/기하 불변.
@@ -17134,7 +17397,8 @@ mod tests {
                 is_continuation: false,
                 start_cut: Vec::new(),
                 end_cut: Vec::new(),
-                is_block_split: false,
+                start_cut_is_block: false,
+                end_cut_is_block: false,
             }]),
             page_with_items(vec![PageItem::PartialTable {
                 para_index: 7,
@@ -17144,7 +17408,8 @@ mod tests {
                 is_continuation: true,
                 start_cut: Vec::new(),
                 end_cut: Vec::new(),
-                is_block_split: false,
+                start_cut_is_block: false,
+                end_cut_is_block: false,
             }]),
         ];
 

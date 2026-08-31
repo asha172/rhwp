@@ -353,6 +353,11 @@ pub(crate) struct RowCutResult {
     pub fully_consumed: bool,
     /// 이 프래그먼트의 콘텐츠 높이 (셀별 표시 높이의 최댓값, 패딩 제외).
     pub consumed_height: f64,
+    /// [분만 2026-08-30] 어느 셀이든 컷이 **중첩 표 run 내부**(첫 행 이후)에서
+    /// 멈췄는가 — 아래한글은 셀 안 중첩 표를 쪽 경계에서 행 단위로 자르지 않고
+    /// 통째로 다음 쪽에 민다(분만 개정사항 표: 중첩 셀 628개 저장 lineseg 리셋 0
+    /// 실측). 호출부(scan)가 이 신호로 행/블록 통이월을 결정한다.
+    pub split_inside_nested: bool,
 }
 
 /// [Task #993] 한 셀의 콘텐츠 유닛 — 합성 줄 1개 또는 중첩 표 atom 1개.
@@ -372,6 +377,10 @@ pub(super) struct CellUnit {
     /// [Task #1073] 이 유닛이 중첩 표의 한 행을 표현하면 그 행 인덱스. 텍스트/일반 유닛은 None.
     /// 분할 행에서 컷 → `NestedTableSplit`(중첩행 범위) 매핑에 사용.
     nested_row: Option<usize>,
+    /// [rnd30 2026-08-31] 중첩 표 한 행을 **파일 저장 배치가 증언한 지점**에서 가른
+    /// 조각일 때, 그 행 안에서 이 조각이 시작하는 오프셋(px). 첫 조각/비분할 = 0.
+    /// `> 0` 이면 이 유닛 앞 경계는 아래한글이 직접 기록한 쪽 경계다.
+    nested_row_frag_offset: f64,
     mixed_nested_fragment: bool,
     mixed_nested_trailing: bool,
     mixed_nested_content_height: f64,
@@ -5014,6 +5023,145 @@ impl LayoutEngine {
         }
     }
 
+    /// [rnd30 2026-08-31] 중첩 표 **한 행**을 파일 저장 배치가 두 쪽에 나눠 뒀다는
+    /// 증언(셀 문단 흐름의 vpos 리셋)을 찾아 그 지점을 행 좌표 px 로 돌려준다.
+    ///
+    /// 왜 필요한가 — 중첩 표의 행은 유닛 하나(atomic)라 남은 예산에 안 들어가면 **통째로**
+    /// 다음 쪽으로 밀린다. 아래한글은 같은 행을 갈라 앞 쪽에 남기므로, 밀린 만큼 뒤 쪽들이
+    /// 통째로 내려가 없던 쪽이 생긴다. 실측(연구개발계획서 pi=177 r0): 파일은 88.8px 을
+    /// 앞 쪽에 남겼는데 rhwp 는 225.1px 을 통째 이월 → 마지막 쪽 꼬리가 223.7px 이어야
+    /// 할 자리에 654.1px 이 남고, 그 차 430.4px 때문에 "작성요령" 상자가 80.8px 모자라
+    /// 다음 쪽으로 밀려 유령 1쪽(p.30)이 생겼다.
+    ///
+    /// 근거는 오직 **파일이 저장한 배치**다 — 새 임계값을 만들지 않는다. 안전 조건:
+    /// - 조각 어느 한쪽이라도 실글자가 없으면 분할하지 않는다(빈 조각 금지 2026-08-28).
+    /// - 리셋이 있는 셀이 여럿이면 지점이 1px 안에서 일치할 때만.
+    /// - 리셋이 없는 셀은 그 지점 전에 내용이 끝날 때만(행 안 셀들이 서로 다른 쪽에
+    ///   걸리는 모호한 행은 제외).
+    /// - 합성 줄(저장 배치 아님)이 섞인 셀이 있으면 제외.
+    fn nested_row_stored_split_offset(
+        &self,
+        nt: &crate::model::table::Table,
+        ri: usize,
+    ) -> Option<f64> {
+        // (분할지점 px, 콘텐츠 끝 px, 앞조각 글자, 뒤조각 글자)
+        let mut cells: Vec<(Option<f64>, f64, bool, bool)> = Vec::new();
+        for cell in nt
+            .cells
+            .iter()
+            .filter(|c| c.row as usize == ri && c.row_span <= 1)
+        {
+            // 한컴 정상 인코딩(첫 문단 vpos=0) 한정 — Task #700 vpos 가드와 같은 전제.
+            let first_vpos = cell
+                .paragraphs
+                .first()
+                .and_then(|p| p.line_segs.first().map(|s| s.vertical_pos))
+                .unwrap_or(-1);
+            if first_vpos != 0 {
+                return None;
+            }
+            let (_, _, pad_top, _) = self.resolve_cell_padding(cell, nt);
+            let mut prev_end: i32 = 0;
+            let mut split_hu: Option<i32> = None;
+            let mut before_text = false;
+            let mut after_text = false;
+            for p in &cell.paragraphs {
+                let has_text = p.text.chars().any(|c| c > '\u{001F}' && c != '\u{FFFC}');
+                for seg in &p.line_segs {
+                    if seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                    {
+                        return None;
+                    }
+                    if split_hu.is_none()
+                        && prev_end > 0
+                        && seg.vertical_pos >= 0
+                        && seg.vertical_pos < prev_end
+                    {
+                        split_hu = Some(prev_end);
+                    }
+                    if has_text {
+                        if split_hu.is_some() {
+                            after_text = true;
+                        } else {
+                            before_text = true;
+                        }
+                    }
+                    prev_end = seg.vertical_pos + seg.line_height;
+                }
+            }
+            cells.push((
+                split_hu.map(|hu| pad_top + hwpunit_to_px(hu, self.dpi)),
+                pad_top + hwpunit_to_px(prev_end.max(0), self.dpi),
+                before_text,
+                after_text,
+            ));
+        }
+        let mut agreed: Option<f64> = None;
+        for (split, _, before_text, after_text) in &cells {
+            let Some(off) = *split else { continue };
+            if !before_text || !after_text || off <= 0.5 {
+                return None;
+            }
+            match agreed {
+                None => agreed = Some(off),
+                Some(prev) if (prev - off).abs() <= 1.0 => {}
+                Some(_) => return None,
+            }
+        }
+        let off = agreed?;
+        for (split, content_end, _, _) in &cells {
+            if split.is_none() && *content_end > off + 1.0 {
+                return None;
+            }
+        }
+        Some(off)
+    }
+
+    /// [rnd30 2026-08-31] 셀 컷 유닛 인덱스 → (중첩 표 행 인덱스, 행 안 오프셋 px).
+    /// 저장 분할(`nested_row_frag_offset`)로 한 행이 유닛 여러 개가 된 경우에도 올바른
+    /// 행/오프셋을 준다. 분할이 없으면 종전과 동일하게 `유닛 인덱스 == 행 인덱스`.
+    pub(crate) fn nested_row_at_unit(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        unit_idx: usize,
+        nrow: usize,
+    ) -> (usize, f64) {
+        let units = self.cell_units(cell, table, styles);
+        if let Some(u) = units.get(unit_idx) {
+            if let Some(r) = u.nested_row {
+                return (r.min(nrow), u.nested_row_frag_offset);
+            }
+        }
+        let last = units
+            .iter()
+            .take(unit_idx.min(units.len()))
+            .filter_map(|u| u.nested_row)
+            .max();
+        (last.map(|r| (r + 1).min(nrow)).unwrap_or(0), 0.0)
+    }
+
+    /// [rnd30 2026-08-31] 컷 끝 유닛 인덱스 → 중첩 표 끝 행(exclusive).
+    pub(crate) fn nested_row_end_at_unit(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        end_unit: usize,
+        nrow: usize,
+    ) -> usize {
+        let units = self.cell_units(cell, table, styles);
+        let hi = end_unit.min(units.len());
+        units
+            .iter()
+            .take(hi)
+            .filter_map(|u| u.nested_row)
+            .max()
+            .map(|r| (r + 1).min(nrow))
+            .unwrap_or(0)
+    }
+
     /// [Task #1949] `cell_units_uncached` 의 메모이즈 래퍼. 거대 셀이 RowBreak 로
     /// 여러 페이지에 걸칠 때 각 페이지 컷 판정이 같은 셀 units 를 재계산하는 O(pages×cell)
     /// 폭증을 제거한다. 셀 포인터를 키로 표 단위 캐시(문서 재조판 경계에서 clear).
@@ -5086,6 +5234,11 @@ impl LayoutEngine {
             hwpunit_to_px((vertical_pos - vpos_origin).max(0), self.dpi)
         };
         let para_count = cell.paragraphs.len();
+        // 파일이 셀 흐름의 끝을 스스로 기록했는가 — 아래 세 곳의 trailing ls 게이트.
+        // ★측정(height_measurer 2단계·2-c단계)과 **반드시 같은 술어**여야 한다.
+        // 컷만 좁히면 rowspan 이 걸친 행은 cut_row_heights 가 mt 를 그대로 써서 무변화이고,
+        // 측정만 좁히면 cut_rows_match_measured(잡음 폭 0.5px)가 행마다 3.2px 로 깨진다.
+        let cell_flow_is_file_attested = crate::renderer::cell_flow_end_is_file_attested(cell);
         let cell_has_visible_content = cell
             .paragraphs
             .iter()
@@ -5119,6 +5272,7 @@ impl LayoutEngine {
                         vis_start: 0,
                         vis_end: 0,
                         nested_row: None,
+                        nested_row_frag_offset: 0.0,
                         mixed_nested_fragment: false,
                         mixed_nested_trailing: false,
                         mixed_nested_content_height: 0.0,
@@ -5141,6 +5295,7 @@ impl LayoutEngine {
                 vis_start: 0,
                 vis_end: 0,
                 nested_row: None,
+                nested_row_frag_offset: 0.0,
                 mixed_nested_fragment: false,
                 mixed_nested_trailing: false,
                 mixed_nested_content_height: 0.0,
@@ -5449,51 +5604,74 @@ impl LayoutEngine {
                     let om_top = hwpunit_to_px(nt.outer_margin_top as i32, self.dpi);
                     let om_bot = hwpunit_to_px(nt.outer_margin_bottom as i32, self.dpi);
                     for (ri, rh) in rhs.iter().enumerate() {
-                        let mut uh = *rh;
+                        // 행 높이에 붙는 여백을 앞/뒤로 나눠 둔다 — 저장 분할 조각의
+                        // 앞 조각에는 앞 여백만, 뒤 조각에는 뒤 여백만 실린다.
+                        let mut lead_extra = 0.0f64;
+                        let mut trail_extra = 0.0f64;
                         let hard_break_before = reset_before && ri == 0;
                         let mut vpos_gap_before = vpos_gap_before_para && ri == 0;
                         if use_vpos_unit_positions && ri == 0 && !hard_break_before {
                             if let Some(seg) = p.line_segs.first() {
                                 let target_top = normalized_vpos_px(seg.vertical_pos);
                                 if target_top > unit_cum {
-                                    uh += target_top - unit_cum;
+                                    lead_extra += target_top - unit_cum;
                                     vpos_gap_before = true;
                                 }
                             }
                         }
                         if ri + 1 < nrow {
-                            uh += ncs;
+                            trail_extra += ncs;
                         }
                         if ri == 0 {
-                            uh += om_top + spacing_before;
+                            lead_extra += om_top + spacing_before;
                         }
                         if ri + 1 == nrow {
-                            uh += om_bot + spacing_after;
+                            trail_extra += om_bot + spacing_after;
                         }
-                        units.push(CellUnit {
-                            height: uh,
-                            hard_break_before,
-                            vpos_gap_before,
-                            para_idx: pi,
-                            vis_start: 0,
-                            vis_end: line_count.max(1),
-                            nested_row: Some(ri),
-                            mixed_nested_fragment: false,
-                            mixed_nested_trailing: false,
-                            mixed_nested_content_height: 0.0,
-                            top_and_bottom_flow: false,
-                            empty_spacer: false,
-                            // 중첩 표의 한 행 — 공백 아닌 글자가 있는 행만 내용으로
-                            // 인정(격자만 그려지는 빈 기입란 행은 거짓 — 위 주석).
-                            has_content: row_has_glyph.get(ri).copied().unwrap_or(true),
-                        });
-                        // [B안] 중첩행 유닛: 문단 자체는 seg 로 시작하므로 첫 행만 대응.
-                        unit_seg_ids.push(if ri == 0 && !p.line_segs.is_empty() {
-                            Some((pi, 0))
-                        } else {
-                            None
-                        });
-                        unit_cum += uh;
+                        let uh = *rh + lead_extra + trail_extra;
+                        // [rnd30 2026-08-31] 이 행을 아래한글이 두 쪽에 나눠 뒀다는 저장
+                        // 증언이 있으면 그 지점에서 유닛을 둘로 낸다. 높이 합은 그대로라
+                        // 예산이 그 사이에 떨어지지 않는 문서는 동작이 완전히 동일하다
+                        // (강제 분할 아님 — hard_break_before 를 세우지 않는다).
+                        let frag_split = self
+                            .nested_row_stored_split_offset(nt, ri)
+                            .filter(|off| *off > 0.5 && *off + 0.5 < *rh);
+                        let frag_heights: Vec<(f64, f64)> = match frag_split {
+                            // (유닛 높이, 행 안 시작 오프셋)
+                            Some(off) => vec![
+                                (lead_extra + off, 0.0),
+                                (*rh - off + trail_extra, off),
+                            ],
+                            None => vec![(uh, 0.0)],
+                        };
+                        for (fi, (fh, frag_off)) in frag_heights.into_iter().enumerate() {
+                            units.push(CellUnit {
+                                height: fh,
+                                hard_break_before: hard_break_before && fi == 0,
+                                vpos_gap_before: vpos_gap_before && fi == 0,
+                                para_idx: pi,
+                                vis_start: 0,
+                                vis_end: line_count.max(1),
+                                nested_row: Some(ri),
+                                nested_row_frag_offset: frag_off,
+                                mixed_nested_fragment: false,
+                                mixed_nested_trailing: false,
+                                mixed_nested_content_height: 0.0,
+                                top_and_bottom_flow: false,
+                                empty_spacer: false,
+                                // 중첩 표의 한 행 — 공백 아닌 글자가 있는 행만 내용으로
+                                // 인정(격자만 그려지는 빈 기입란 행은 거짓 — 위 주석).
+                                // 저장 분할 조각은 양쪽 모두 실글자가 있을 때만 만들어진다.
+                                has_content: row_has_glyph.get(ri).copied().unwrap_or(true),
+                            });
+                            // [B안] 중첩행 유닛: 문단 자체는 seg 로 시작하므로 첫 행만 대응.
+                            unit_seg_ids.push(if ri == 0 && fi == 0 && !p.line_segs.is_empty() {
+                                Some((pi, 0))
+                            } else {
+                                None
+                            });
+                            unit_cum += fh;
+                        }
                     }
                     append_non_inline_units(
                         &mut units,
@@ -5559,6 +5737,7 @@ impl LayoutEngine {
                                 vis_start: line_count,
                                 vis_end: line_count,
                                 nested_row: None,
+                                nested_row_frag_offset: 0.0,
                                 mixed_nested_fragment: true,
                                 mixed_nested_trailing: trailing,
                                 mixed_nested_content_height: content_h,
@@ -5604,7 +5783,9 @@ impl LayoutEngine {
                             table.page_break,
                             crate::model::table::TablePageBreak::RowBreak
                         ) && !table.common.treat_as_char;
-                        let include_trailing_ls = !is_cell_last_line || para_count > 1;
+                        // 파일 증언 게이트 (cell_flow_is_file_attested 정의 주석 참조).
+                        let include_trailing_ls = !is_cell_last_line
+                            || (para_count > 1 && !cell_flow_is_file_attested);
                         let include_trailing_ls =
                             include_trailing_ls && (!is_cell_last_line || !is_block_rowbreak);
                         let mut lh = if include_trailing_ls { h + ls } else { h };
@@ -5653,6 +5834,7 @@ impl LayoutEngine {
                             vis_start: li,
                             vis_end: li + 1,
                             nested_row: None,
+                            nested_row_frag_offset: 0.0,
                             mixed_nested_fragment: false,
                             mixed_nested_trailing: false,
                             mixed_nested_content_height: 0.0,
@@ -5742,6 +5924,7 @@ impl LayoutEngine {
                                 vis_start: line_count,
                                 vis_end: line_count,
                                 nested_row: None,
+                                nested_row_frag_offset: 0.0,
                                 mixed_nested_fragment: true,
                                 mixed_nested_trailing: trailing,
                                 mixed_nested_content_height: content_h,
@@ -5832,7 +6015,9 @@ impl LayoutEngine {
                                 table.page_break,
                                 crate::model::table::TablePageBreak::RowBreak
                             ) && !table.common.treat_as_char;
-                            let include_trailing_ls = !is_cell_last_line || para_count > 1;
+                            // 파일 증언 게이트 (cell_flow_is_file_attested 정의 주석 참조).
+                            let include_trailing_ls = !is_cell_last_line
+                                || (para_count > 1 && !cell_flow_is_file_attested);
                             let include_trailing_ls =
                                 include_trailing_ls && (!is_cell_last_line || !is_block_rowbreak);
                             let mut lh = if include_trailing_ls { h + ls } else { h };
@@ -5892,6 +6077,7 @@ impl LayoutEngine {
                         line_count.max(1)
                     },
                     nested_row: None,
+                    nested_row_frag_offset: 0.0,
                     mixed_nested_fragment: false,
                     mixed_nested_trailing: false,
                     mixed_nested_content_height: 0.0,
@@ -5919,7 +6105,9 @@ impl LayoutEngine {
                     let h = corrected_h(line, li);
                     let ls = hwpunit_to_px(line.line_spacing, self.dpi);
                     let is_cell_last_line = is_last_para && li + 1 == line_count;
-                    let include_trailing_ls = !is_cell_last_line || para_count > 1;
+                    // 파일 증언 게이트 (cell_flow_is_file_attested 정의 주석 참조).
+                    let include_trailing_ls =
+                        !is_cell_last_line || (para_count > 1 && !cell_flow_is_file_attested);
                     let include_trailing_ls =
                         include_trailing_ls && (!is_cell_last_line || !is_block_rowbreak);
                     let mut lh = if include_trailing_ls { h + ls } else { h };
@@ -5991,6 +6179,7 @@ impl LayoutEngine {
                             li + 1
                         },
                         nested_row: None,
+                        nested_row_frag_offset: 0.0,
                         mixed_nested_fragment: false,
                         mixed_nested_trailing: false,
                         mixed_nested_content_height: 0.0,
@@ -6418,6 +6607,7 @@ impl LayoutEngine {
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
+        let mut split_inside_nested = false;
         const HARD_BREAK_REMAINING_TOLERANCE_PX: f64 = 32.0;
         const ROWBREAK_VISIBLE_TAIL_OVERFLOW_TOLERANCE_PX: f64 = 120.0;
         let row_has_top_and_bottom_flow = row_cells
@@ -6437,10 +6627,16 @@ impl LayoutEngine {
                     .iter()
                     .map(|u| {
                         format!(
-                            "h={:.1}{}{}{}v{}..{}",
+                            "h={:.1}{}{}{}{}v{}..{}",
                             u.height,
                             if u.empty_spacer { " sp" } else { "" },
                             if u.top_and_bottom_flow { " tb" } else { "" },
+                            match u.nested_row {
+                                Some(r) if u.nested_row_frag_offset > 0.5 =>
+                                    format!(" nr{r}@{:.1}", u.nested_row_frag_offset),
+                                Some(r) => format!(" nr{r}"),
+                                None => String::new(),
+                            },
                             if u.hard_break_before { " hb " } else { " " },
                             u.vis_start,
                             u.vis_end,
@@ -6525,8 +6721,15 @@ impl LayoutEngine {
                     break;
                 }
                 if j > start && h + u.height > avail_height {
+                    // [분만 2026-08-30] 꼬리 grace 는 텍스트 줄 전용 — 중첩 표 유닛은 제외.
+                    // 중첩 표의 행(특히 머리행)이 이 120px grace 로 예산을 넘겨 소비되면
+                    // 쪽 하단에 잘린 행 sliver 가 그려진다(분만취약지 개정사항 표 p.9:
+                    // 중첩 C등급 표 머리행 overflow 95.0px 실측 — 아래한글은 중첩 표를
+                    // 통째로 다음 쪽에 민다).
                     let visible_tail_before_spacer = relaxed_hard_break
                         && !u.empty_spacer
+                        && u.nested_row.is_none()
+                        && !u.mixed_nested_fragment
                         && u.vis_start < u.vis_end
                         && h + u.height
                             <= avail_height + ROWBREAK_VISIBLE_TAIL_OVERFLOW_TOLERANCE_PX
@@ -6578,6 +6781,9 @@ impl LayoutEngine {
             {
                 hit_hard_break = true;
             }
+            if Self::cut_stops_inside_nested_run(&units, start, j) {
+                split_inside_nested = true;
+            }
             if j < units.len() {
                 fully_consumed = false;
             }
@@ -6610,7 +6816,23 @@ impl LayoutEngine {
             hit_hard_break,
             fully_consumed,
             consumed_height,
+            split_inside_nested,
         }
+    }
+
+    /// [분만 2026-08-30] 컷 정지점이 중첩 표 run **내부**(첫 행 이후)인가 —
+    /// 소비 prefix 가 run 을 가른 상태. 저장 hard-break 정지는 제외(한글의
+    /// 실제 쪽 경계 기록 — 단, 실측상 중첩 셀엔 리셋이 없어 사실상 미발동).
+    /// [rnd30 2026-08-31] 정지점이 **파일이 기록한 행 내부 쪽 경계**(저장 vpos 리셋으로
+    /// 갈린 조각의 시작)면 제외한다 — hard-break 정지를 제외하는 것과 같은 이유로,
+    /// 아래한글이 직접 그 자리에서 쪽을 갈랐다는 증언이기 때문.
+    fn cut_stops_inside_nested_run(units: &[CellUnit], start: usize, j: usize) -> bool {
+        j > start
+            && j < units.len()
+            && !units[j].hard_break_before
+            && units[j].nested_row_frag_offset <= 0.5
+            && units[j].nested_row.map_or(false, |x| x > 0)
+            && units[j - 1].nested_row.is_some()
     }
 
     /// [Task #1025] 행블록 컷 — rowspan(rs>1) 셀로 묶인 연속 행 블록 `[b_start, b_end)`
@@ -6642,6 +6864,7 @@ impl LayoutEngine {
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
+        let mut split_inside_nested = false;
         const HARD_BREAK_REMAINING_TOLERANCE_PX: f64 = 32.0;
         const ROWBREAK_VISIBLE_TAIL_OVERFLOW_TOLERANCE_PX: f64 = 120.0;
         let block_has_top_and_bottom_flow = cells
@@ -6655,6 +6878,35 @@ impl LayoutEngine {
         let allow_midpage_reset_absorb = self.is_hwpx_source.get() || block_has_top_and_bottom_flow;
         for (i, cell) in cells.iter().enumerate() {
             let units = self.cell_units(cell, table, styles);
+            if std::env::var("RHWP_CUT_DBG").is_ok() {
+                let desc: Vec<String> = units
+                    .iter()
+                    .map(|u| {
+                        format!(
+                            "h={:.1}{}{}{}{}v{}..{}",
+                            u.height,
+                            if u.empty_spacer { " sp" } else { "" },
+                            if u.top_and_bottom_flow { " tb" } else { "" },
+                            match u.nested_row {
+                                Some(r) => format!(" nr{r}"),
+                                None => String::new(),
+                            },
+                            if u.hard_break_before { " hb " } else { " " },
+                            u.vis_start,
+                            u.vis_end,
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "BLKCUT_DBG r{}c{} i={} avail={:.1} start={} units=[{}]",
+                    cell.row,
+                    cell.col,
+                    i,
+                    avail_height,
+                    start_cut.get(i).copied().unwrap_or(0),
+                    desc.join(" | ")
+                );
+            }
             let start = start_cut.get(i).copied().unwrap_or(0).min(units.len());
             let mut j = start;
             let mut h = 0.0f64;
@@ -6711,8 +6963,12 @@ impl LayoutEngine {
                     break;
                 }
                 if j > start && h + u.height > avail_height {
+                    // [분만 2026-08-30] advance_row_cut 과 동일 — 중첩 표 유닛은 꼬리
+                    // grace 제외(잘린 중첩 행 sliver 방지, 분만 p.9 실측 95.0px).
                     let visible_tail_before_spacer = relaxed_hard_break
                         && !u.empty_spacer
+                        && u.nested_row.is_none()
+                        && !u.mixed_nested_fragment
                         && u.vis_start < u.vis_end
                         && h + u.height
                             <= avail_height + ROWBREAK_VISIBLE_TAIL_OVERFLOW_TOLERANCE_PX
@@ -6761,6 +7017,9 @@ impl LayoutEngine {
                 )
             {
                 hit_hard_break = true;
+            }
+            if Self::cut_stops_inside_nested_run(&units, start, j) {
+                split_inside_nested = true;
             }
             if j < units.len() {
                 fully_consumed = false;
@@ -6816,6 +7075,7 @@ impl LayoutEngine {
             hit_hard_break,
             fully_consumed,
             consumed_height,
+            split_inside_nested,
         }
     }
 
@@ -6845,6 +7105,7 @@ impl LayoutEngine {
         let mut hit_hard_break = false;
         let mut fully_consumed = true;
         let mut consumed_height = 0.0f64;
+        let mut split_inside_nested = false;
         // [#2291] plain 블록 walk(advance_row_block_cut)와 동일한 relaxed_hard_break
         // 의미론 — 한글 2022 는 재개방 시 저장 vpos-reset(원저작 쪽나눔 흔적)을
         // 무시하고 fresh 재배치로 쪽을 만충한다(연결맵 p26 = 81줄 실측, #2291).
@@ -6961,6 +7222,9 @@ impl LayoutEngine {
                     units.get(j).map(|u| u.height).unwrap_or(0.0)
                 );
             }
+            if Self::cut_stops_inside_nested_run(&units, start, j) {
+                split_inside_nested = true;
+            }
             end_cut.push(j);
             starts.push(start);
             cell_row_offsets.push(row_offset);
@@ -6988,6 +7252,7 @@ impl LayoutEngine {
             hit_hard_break,
             fully_consumed,
             consumed_height,
+            split_inside_nested,
         }
     }
 
@@ -7727,6 +7992,83 @@ impl LayoutEngine {
         }
 
         extra
+    }
+
+    /// [Task #993/#1022] 분할 컷이 쓰는 **행별 높이 한 벌**.
+    ///
+    /// `scan_block_table_split_rows` 의 컷 판정과 저장-분할 증거 게이트
+    /// (`cut_rows_match_measured`)가 **같은 산식 한 벌**을 쓰도록 여기로 모았다 —
+    /// 두 벌로 갈리면 "컷이 렌더와 맞는가"라는 질문 자체가 무의미해진다.
+    ///
+    /// rowspan 행은 저장 행 높이(MeasuredTable)를 권위로 쓴다(렌더러도 동일). 다만
+    /// 같은 행의 `row_span==1` 셀 내용이 저장 행 높이를 RowBreak 허용 오차보다 크게
+    /// 초과하면 저장 높이가 실제보다 작게 기록된 경우이므로 컷 높이를 쓴다.
+    pub(crate) fn cut_row_heights(
+        &self,
+        table: &crate::model::table::Table,
+        mt_row_heights: &[f64],
+        styles: &ResolvedStyleSet,
+    ) -> Vec<f64> {
+        let row_count = mt_row_heights.len();
+        let rowspan_touched: Vec<bool> = (0..row_count)
+            .map(|r| {
+                table.cells.iter().any(|c| {
+                    c.row_span > 1
+                        && (c.row as usize) <= r
+                        && r < c.row as usize + c.row_span as usize
+                })
+            })
+            .collect();
+        (0..row_count)
+            .map(|r| {
+                let has_single_row_cells = table
+                    .cells
+                    .iter()
+                    .any(|c| c.row as usize == r && c.row_span == 1);
+                let row_cut_h = if has_single_row_cells {
+                    self.row_cut_content_height(table, r, &[], &[], styles)
+                } else {
+                    0.0
+                };
+                let row_content_significantly_exceeds_stored = has_single_row_cells
+                    && row_cut_h > mt_row_heights[r] + ROWBREAK_OBJECT_BOTTOM_BLEED_TOLERANCE_PX;
+                let allow_rowspan_content_height = row_content_significantly_exceeds_stored;
+                if rowspan_touched[r] && (!has_single_row_cells || !allow_rowspan_content_height) {
+                    mt_row_heights[r]
+                } else if has_single_row_cells {
+                    row_cut_h
+                } else {
+                    mt_row_heights[r]
+                }
+            })
+            .collect()
+    }
+
+    /// [이식형 2026-08-31] 분할 컷이 쓰는 행높이가 **렌더가 실제로 그리는** 측정 행높이와
+    /// 행마다 일치하는가.
+    ///
+    /// 왜 필요한가: 압축(fit-down)을 막아 표의 쪽 분할을 열어 주는 것은, 그 **분할 경계를
+    /// 일관되게 계산할 수 있을 때만** 안전하다. 컷 산식과 측정 산식이 어긋나면 조판은
+    /// "들어간다"고 판정한 자리에 렌더가 더 큰 행을 그려 괘선이 쪽 밖으로 잘린다.
+    /// 실측(2026-08-31): 이식형 sec2 pi=295 는 12행 전부 **완전 동일**(cut 803.5 = mt 803.5,
+    /// 행 단위 차 0.0px)인데 통합검사 sec0 pi=934 는 41행 중 작은 행들이 12.5 vs 14.4 로
+    /// **행마다 1.9px**, 합 896.6 vs 917.1 = **20.5px** 어긋난다. 0.0 과 1.9 사이는 골이
+    /// 넓으므로 이 코드베이스 전반의 라운딩 잡음 폭 0.5px 를 그대로 쓴다(새 임계 아님).
+    /// 합이 아니라 **행마다** 보는 이유는 과대/과소가 서로 상쇄되어 0 으로 보이는 것을 막기 위함.
+    pub(crate) fn cut_rows_match_measured(
+        &self,
+        table: &crate::model::table::Table,
+        mt_row_heights: &[f64],
+        styles: &ResolvedStyleSet,
+    ) -> bool {
+        const ROUNDING_NOISE_PX: f64 = 0.5;
+        if mt_row_heights.is_empty() {
+            return false;
+        }
+        self.cut_row_heights(table, mt_row_heights, styles)
+            .iter()
+            .zip(mt_row_heights)
+            .all(|(cut, mt)| (cut - mt).abs() <= ROUNDING_NOISE_PX)
     }
 
     /// [Task #993 / #1022] 분할 행에서 컷 범위 `[start_cut, end_cut)` 사이의

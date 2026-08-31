@@ -315,10 +315,19 @@ pub enum PageItem {
         /// [Task #993] `end_row-1`행의 끝 컷 — 이 페이지에서 보일 마지막 유닛
         /// 까지의 셀별 소비 유닛 수. 빈 Vec = 끝까지.
         end_cut: Vec<usize>,
-        /// [Task #1025] true 이면 컷이 rowspan 블록-셀 `(row,col)` 인덱스
-        /// (`advance_row_block_cut`). false 이면 단일 행 `row_span==1` col 인덱스
-        /// (`advance_row_cut`, 기존). page-larger 셀 내부 분할에서만 true.
-        is_block_split: bool,
+        /// [Task #1025 / 분만 2026-08-30] true 이면 `start_cut` 이 rowspan 블록-셀
+        /// `(row,col)` 인덱스(`advance_row_block_cut`). false 이면 단일 행
+        /// `row_span==1` col 인덱스(`advance_row_cut`, 기존).
+        ///
+        /// ★시작/끝 컷의 서식은 **독립**이다 — 한 조각이 per-row 시작 컷(직전
+        /// 조각의 행-내부 분할 산출)과 블록 끝 컷(이번 조각의 블록 분할)을 동시에
+        /// 가질 수 있다(분만취약지 sec=2 표 조각6 실측: start=[4,13,12] per-row,
+        /// end=[6,3,9,10,0,0,0] 블록). 종전 단일 `is_block_split` 은 두 서식을 OR 로
+        /// 뭉개, 렌더러가 per-row 시작 컷을 블록 인덱스로 조회 → None → 0 → 이미
+        /// 그린 행 앞부분을 다시 그렸다(p.9 이중 그리기 +228px, overflow 227.3px).
+        start_cut_is_block: bool,
+        /// `end_cut` 의 서식 — true 이면 블록-셀 인덱스. `start_cut_is_block` 참조.
+        end_cut_is_block: bool,
     },
     /// 그리기 개체
     Shape {
@@ -449,7 +458,8 @@ impl PageItem {
                 is_continuation,
                 start_cut,
                 end_cut,
-                is_block_split,
+                start_cut_is_block,
+                end_cut_is_block,
             } => PageItem::PartialTable {
                 para_index: adjust(*para_index),
                 control_index: *control_index,
@@ -458,7 +468,8 @@ impl PageItem {
                 is_continuation: *is_continuation,
                 start_cut: start_cut.clone(),
                 end_cut: end_cut.clone(),
-                is_block_split: *is_block_split,
+                start_cut_is_block: *start_cut_is_block,
+                end_cut_is_block: *end_cut_is_block,
             },
             PageItem::Shape {
                 para_index,

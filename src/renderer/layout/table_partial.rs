@@ -98,7 +98,8 @@ impl LayoutEngine {
         is_continuation: bool,
         start_cut: &[usize],
         end_cut: &[usize],
-        is_block_split: bool,
+        start_cut_is_block: bool,
+        end_cut_is_block: bool,
         cell_spacing: f64,
         col_count: usize,
         row_count: usize,
@@ -183,24 +184,26 @@ impl LayoutEngine {
             }
 
             // 이 셀이 분할 행에 속하는지 판별 (clip 플래그에 사용)
-            // [Task #1025] page-larger 블록 분할이면 컷이 블록-셀 인덱스 → 블록 범위
-            // (rowspan-확장)와 셀 교차로 판정. 그 외는 기존 per-row 판정.
-            let split_start_block = if is_block_split && !start_cut.is_empty() {
+            // [Task #1025 / 분만 2026-08-30] 시작·끝 컷은 서식이 독립이다 — 각 측이
+            // 블록 컷이면 블록 범위(rowspan-확장)와 셀 교차로, per-row 컷이면 기존
+            // 행 일치로 판정한다. (종전 단일 is_block_split 은 per-row 시작 컷을
+            // 블록 인덱스로 오해석 → 조회 실패 → su=0 → 행 앞부분 이중 렌더.)
+            let split_start_block = if start_cut_is_block && !start_cut.is_empty() {
                 Some(rowspan_block_range(table, start_row))
             } else {
                 None
             };
-            let split_end_block = if is_block_split && !end_cut.is_empty() {
+            let split_end_block = if end_cut_is_block && !end_cut.is_empty() {
                 Some(rowspan_block_range(table, end_row.saturating_sub(1)))
             } else {
                 None
             };
-            let is_split_start_row = if is_block_split {
+            let is_split_start_row = if start_cut_is_block {
                 split_start_block.is_some_and(|(s, e)| cell_row < e && cell_end_row > s)
             } else {
                 !start_cut.is_empty() && cell_row == start_row
             };
-            let is_split_end_row = if is_block_split {
+            let is_split_end_row = if end_cut_is_block {
                 split_end_block.is_some_and(|(s, e)| cell_row < e && cell_end_row > s)
             } else {
                 !end_cut.is_empty() && cell_row == end_row.saturating_sub(1)
@@ -216,15 +219,20 @@ impl LayoutEngine {
             let straddles_fragment_end = cell_row < render_range_end
                 && (cell_end_row > render_range_end
                     || (cell_end_row == render_range_end && !end_cut.is_empty()));
-            let is_rowbreak_straddle = !is_block_split
-                && !is_in_split_row
+            // [분만 2026-08-30] straddle 부기는 "그 경계의 컷이 per-row 라 rowspan
+            // 셀이 컷 벡터에 안 담긴" 측에만 필요하다 — 블록 컷 측은 rowspan 셀도
+            // 블록 인덱스로 컷에 담겨(is_in_split_row 경로) 여기 오지 않는다.
+            // 혼합 조각(시작 per-row·끝 블록)에서 시작 경계를 걸친 rowspan 셀이
+            // 종전 단일 플래그(true)로 straddle 을 잃고 전체 재렌더되던 결함 정정.
+            let is_rowbreak_straddle = !is_in_split_row
                 && cell.row_span > 1
                 && !is_repeated_header_cell
                 && matches!(
                     table.page_break,
                     crate::model::table::TablePageBreak::RowBreak
                 )
-                && (straddles_fragment_start || straddles_fragment_end);
+                && ((straddles_fragment_start && !start_cut_is_block)
+                    || (straddles_fragment_end && !end_cut_is_block));
 
             let cell_id = tree.next_id();
             let mut cell_node = RenderNode::new(
@@ -313,41 +321,48 @@ impl LayoutEngine {
             }
 
             // 분할 행: [Task #993/#1025] start_cut/end_cut(유닛 컷)으로 표시할 줄 범위 계산.
-            // 블록 분할이면 블록-셀 (row,col) 인덱스, 그 외는 행내 row_span==1 col 인덱스.
+            // [분만 2026-08-30] 측별 서식 — 블록 컷 측은 블록-셀 (row,col) 인덱스,
+            // per-row 컷 측은 행내 row_span==1 col 인덱스로 각각 조회한다.
             let cut_units: Option<(usize, usize)> = if is_in_split_row {
-                let pair = if is_block_split {
-                    let su = match (is_split_start_row, split_start_block) {
-                        (true, Some((bs, be))) => block_cut_index(table, bs, be, cell)
-                            .and_then(|i| start_cut.get(i).copied())
-                            .unwrap_or(0),
-                        _ => 0,
-                    };
-                    let eu = match (is_split_end_row, split_end_block) {
-                        (true, Some((bs, be))) => block_cut_index(table, bs, be, cell)
-                            .and_then(|i| end_cut.get(i).copied())
-                            .unwrap_or(usize::MAX),
-                        _ => usize::MAX,
-                    };
-                    (su, eu)
-                } else {
-                    let cut_idx = table
+                let per_row_cut_idx = || {
+                    table
                         .cells
                         .iter()
                         .filter(|c| c.row_span == 1 && c.row == cell.row && c.col < cell.col)
-                        .count();
-                    let su = if is_split_start_row {
-                        start_cut.get(cut_idx).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let eu = if is_split_end_row {
-                        end_cut.get(cut_idx).copied().unwrap_or(usize::MAX)
-                    } else {
-                        usize::MAX
-                    };
-                    (su, eu)
+                        .count()
                 };
-                Some(pair)
+                let su = if is_split_start_row {
+                    if start_cut_is_block {
+                        match split_start_block {
+                            Some((bs, be)) => block_cut_index(table, bs, be, cell)
+                                .and_then(|i| start_cut.get(i).copied())
+                                .unwrap_or(0),
+                            None => 0,
+                        }
+                    } else {
+                        // per-row 컷: is_split_start_row ⇒ cell.row == start_row 라
+                        // start_cut(= start_row 행의 rs==1 col 순 벡터) 인덱싱이 유효.
+                        start_cut.get(per_row_cut_idx()).copied().unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
+                let eu = if is_split_end_row {
+                    if end_cut_is_block {
+                        match split_end_block {
+                            Some((bs, be)) => block_cut_index(table, bs, be, cell)
+                                .and_then(|i| end_cut.get(i).copied())
+                                .unwrap_or(usize::MAX),
+                            None => usize::MAX,
+                        }
+                    } else {
+                        // per-row 컷: is_split_end_row ⇒ cell.row == end_row-1.
+                        end_cut.get(per_row_cut_idx()).copied().unwrap_or(usize::MAX)
+                    }
+                } else {
+                    usize::MAX
+                };
+                Some((su, eu))
             } else if is_rowbreak_straddle {
                 // [Task #1748] 높이 기반 유닛 컷. 이전 프래그먼트 소비 높이(prior_h)는
                 // 2b 오버라이드와 동일한 식으로 재계산 — 온전 행은 컷 측정
@@ -1266,8 +1281,16 @@ impl LayoutEngine {
                                                 nested_table.cell_spacing as i32,
                                                 self.dpi,
                                             );
-                                            let start_row = su.min(nrow);
-                                            let end_row = eu.min(nrow);
+                                            // [rnd30 2026-08-31] 저장 분할로 한 행이 유닛
+                                            // 여러 개가 될 수 있으므로 유닛 인덱스를 행
+                                            // 인덱스로 환산한다(분할 없으면 종전과 동일).
+                                            let (start_row, offset_within_start) = self
+                                                .nested_row_at_unit(
+                                                    cell, table, styles, su, nrow,
+                                                );
+                                            let end_row = self.nested_row_end_at_unit(
+                                                cell, table, styles, eu, nrow,
+                                            );
                                             let mut vis_h = 0.0;
                                             for r in start_row..end_row {
                                                 vis_h += nrow_heights[r];
@@ -1275,12 +1298,13 @@ impl LayoutEngine {
                                                     vis_h += ncs;
                                                 }
                                             }
+                                            let vis_h = (vis_h - offset_within_start).max(0.0);
                                             Some(NestedTableSplit {
                                                 start_row,
                                                 end_row,
                                                 visible_height: vis_h,
                                                 flow_height: vis_h,
-                                                offset_within_start: 0.0,
+                                                offset_within_start,
                                             })
                                         } else if nested_h > available_h + 0.5 {
                                             let ncol = nested_table.col_count as usize;
@@ -1434,7 +1458,8 @@ impl LayoutEngine {
         is_continuation: bool,
         start_cut: &[usize],
         end_cut: &[usize],
-        is_block_split: bool,
+        start_cut_is_block: bool,
+        end_cut_is_block: bool,
         host_margin_left: f64,
         host_margin_right: f64,
         measured_table: Option<&MeasuredTable>,
@@ -1557,19 +1582,24 @@ impl LayoutEngine {
                     }
                 }
             }
-            // [Task #1025] page-larger 블록 분할(is_block_split)이면 컷이 rowspan
-            // 블록-셀 인덱스 → 블록 범위(rowspan-확장)로 per-row 컷 매핑. 그 외(일반
-            // 분할)는 기존 per-row(row_span==1) 경로 유지(rowspan 행은 atomic).
-            let start_block = if is_block_split && !start_cut.is_empty() {
+            // [Task #1025] page-larger 블록 분할이면 컷이 rowspan 블록-셀 인덱스
+            // → 블록 범위(rowspan-확장)로 per-row 컷 매핑. 그 외(일반 분할)는 기존
+            // per-row(row_span==1) 경로 유지(rowspan 행은 atomic).
+            // [분만 2026-08-30] 측별 서식: 각 블록은 그 측의 컷이 블록 서식일 때만
+            // 성립한다. 혼합 조각(예: 시작 per-row·끝 블록)에서 시작 행(start_row)은
+            // per-row 경로로 컷 높이를 적용해야 한다 — 종전 단일 플래그는 시작 행을
+            // 블록 경로로 보내 컷 조회 실패(su=0) → 행 전체 높이로 오산했다.
+            let start_block = if start_cut_is_block && !start_cut.is_empty() {
                 Some(rowspan_block_range(table, start_row))
             } else {
                 None
             };
-            let end_block = if is_block_split && !end_cut.is_empty() {
+            let end_block = if end_cut_is_block && !end_cut.is_empty() {
                 Some(rowspan_block_range(table, split_last_row))
             } else {
                 None
             };
+            let any_block_cut = start_cut_is_block || end_cut_is_block;
             for r in rows_to_set {
                 if r >= row_count {
                     continue;
@@ -1579,9 +1609,26 @@ impl LayoutEngine {
                         && (c.row as usize) <= r
                         && r < c.row as usize + c.row_span as usize
                 });
-                if is_block_split {
-                    let in_start = start_block.is_some_and(|(s, e)| s <= r && r < e);
-                    let in_end = end_block.is_some_and(|(s, e)| s <= r && r < e);
+                let in_start = start_block.is_some_and(|(s, e)| s <= r && r < e);
+                let in_end = end_block.is_some_and(|(s, e)| s <= r && r < e);
+                // 이 행에 적용될 per-row 서식 컷 (해당 측이 per-row 일 때만).
+                let per_row_su: &[usize] = if !start_cut_is_block && r == start_row {
+                    start_cut
+                } else {
+                    &[]
+                };
+                let per_row_eu: &[usize] = if !end_cut_is_block && r == split_last_row {
+                    end_cut
+                } else {
+                    &[]
+                };
+                // 라우팅: 블록 컷에 물린 행(in_start/in_end)과, 블록 조각의 컷 무관
+                // 행(종전 is_block_split 경로 보존)은 블록 경로. per-row 컷이 걸린
+                // 행(혼합 조각의 반대 측)은 per-row 경로.
+                if in_start
+                    || in_end
+                    || (any_block_cut && per_row_su.is_empty() && per_row_eu.is_empty())
+                {
                     // 분할 블록 밖 rowspan 행은 컷 모델 밖 — resolve_row_heights 유지.
                     if rowspan_touched && !in_start && !in_end {
                         continue;
@@ -1652,8 +1699,8 @@ impl LayoutEngine {
                         row_heights[r] = 0.0;
                     }
                 } else {
-                    let su: &[usize] = if r == start_row { start_cut } else { &[] };
-                    let eu: &[usize] = if r == split_last_row { end_cut } else { &[] };
+                    let su: &[usize] = per_row_su;
+                    let eu: &[usize] = per_row_eu;
                     // 기존 per-row 경로에서 rowspan 행은 기본적으로 atomic
                     // (resolve_row_heights) 유지. 단 RowBreak 의 큰 rowspan 블록 내부
                     // 행을 typeset 이 per-row cut 으로 분할한 split boundary 에서는
@@ -1699,7 +1746,9 @@ impl LayoutEngine {
             // 블록 마지막 행에 차액을 가산한다 — rowspan 셀 bbox 가 컷 가시
             // 높이와 정합해야 클립/valign 이 컷 의미대로 동작한다 (typeset 의
             // consumed_height 와 동일 좌표계).
-            if is_block_split {
+            // [분만 2026-08-30] 블록은 측별 게이트를 이미 통과했으므로(위 start_block/
+            // end_block) 어느 한 측이라도 블록 컷이면 그 블록만 보정한다.
+            if start_cut_is_block || end_cut_is_block {
                 let mut blocks: Vec<(usize, usize)> = Vec::new();
                 for b in [start_block, end_block].into_iter().flatten() {
                     if !blocks.contains(&b) {
@@ -1912,7 +1961,8 @@ impl LayoutEngine {
             is_continuation,
             start_cut,
             end_cut,
-            is_block_split,
+            start_cut_is_block,
+            end_cut_is_block,
             cell_spacing,
             col_count,
             row_count,

@@ -24438,7 +24438,8 @@ struct Issue2214TargetCut {
     is_continuation: bool,
     start_cut: Vec<usize>,
     end_cut: Vec<usize>,
-    is_block_split: bool,
+    start_cut_is_block: bool,
+    end_cut_is_block: bool,
 }
 
 fn issue2214_target_cuts(doc: &HwpDocument) -> Vec<Issue2214TargetCut> {
@@ -24477,7 +24478,8 @@ fn issue2214_target_cuts(doc: &HwpDocument) -> Vec<Issue2214TargetCut> {
                         is_continuation,
                         start_cut,
                         end_cut,
-                        is_block_split,
+                        start_cut_is_block,
+                        end_cut_is_block,
                     } => Some(Issue2214TargetCut {
                         page_index: page.page_index,
                         start_row: *start_row,
@@ -24485,7 +24487,8 @@ fn issue2214_target_cuts(doc: &HwpDocument) -> Vec<Issue2214TargetCut> {
                         is_continuation: *is_continuation,
                         start_cut: start_cut.clone(),
                         end_cut: end_cut.clone(),
-                        is_block_split: *is_block_split,
+                        start_cut_is_block: *start_cut_is_block,
+                        end_cut_is_block: *end_cut_is_block,
                     }),
                     _ => None,
                 })
@@ -24512,7 +24515,8 @@ fn issue2214_assert_cut_continuity(label: &str, state: &str, cuts: &[Issue2214Ta
         "{label} {state}: final fragment consumes the target table"
     );
     assert!(
-        cuts.iter().all(|cut| !cut.is_block_split),
+        cuts.iter()
+            .all(|cut| !cut.start_cut_is_block && !cut.end_cut_is_block),
         "{label} {state}: #2214 fixture must remain a non-block split chain"
     );
     for cut in cuts {
