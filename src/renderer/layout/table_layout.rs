@@ -404,6 +404,14 @@ pub(crate) struct NestedTableSplit {
     pub flow_height: f64,
     /// start_row 내부 오프셋: 이미 이전 페이지에 렌더링된 start_row 상단 부분의 높이
     pub offset_within_start: f64,
+    /// [dupfix 2026-08-31] `offset_within_start` 를 **격자에도** 반영할지.
+    ///
+    /// 거짓(종전 경로) = 격자는 start_row 상단부터 그대로 그리고 셀 **내용만** 위로
+    /// 끌어올린다. 그래서 start_row 다음 행부터는 격자와 내용이 오프셋만큼 어긋나
+    /// 그 행 머리 몇 줄이 잘려 나간다(실측: 연구개발 p.27 의 "개인정보보호법 제17조"
+    /// 첫 줄들). 참 = 격자도 같이 끌어올려 모든 행에서 격자와 내용이 일치한다.
+    /// 조각 전체 높이는 두 경우 모두 `visible_height` 로 같으므로 넘침량은 불변이다.
+    pub offset_in_grid: bool,
 }
 
 /// 중첩 표에서 pixel offset/space를 행 범위로 변환한다.
@@ -422,6 +430,7 @@ pub(crate) fn calc_nested_split_rows(
             visible_height: 0.0,
             flow_height: 0.0,
             offset_within_start: 0.0,
+            offset_in_grid: false,
         };
     }
 
@@ -489,6 +498,7 @@ pub(crate) fn calc_nested_split_rows(
         visible_height,
         flow_height: visible_height,
         offset_within_start: 0.0,
+        offset_in_grid: false,
     }
 }
 
@@ -965,28 +975,44 @@ impl LayoutEngine {
         }
 
         // 중첩 표 부분 렌더링: row_y를 시프트하여 보이는 행만 표시
-        let (row_y_shift, split_row_range, split_y_offset) = if let Some(split) = nested_split {
-            let sr = split.start_row.min(row_count);
-            let er = split.end_row.min(row_count);
-            let shift = row_y[sr];
-            // row_y를 시프트하여 start_row가 0에서 시작하도록 함
-            for y in row_y.iter_mut() {
-                *y -= shift;
-            }
-            // end_row 이후의 모든 row_y를 캡하여 spanning 셀이 보이는 영역을 초과하지 않도록 함
-            let cap_y = if split.visible_height > 0.0 {
-                split.visible_height.min(row_y[er])
+        let (row_y_shift, split_row_range, split_y_offset, split_offset_in_grid) =
+            if let Some(split) = nested_split {
+                let sr = split.start_row.min(row_count);
+                let er = split.end_row.min(row_count);
+                // [dupfix 2026-08-31] `offset_in_grid` 면 격자도 오프셋만큼 함께 올린다 —
+                // 그래야 start_row 다음 행부터 격자와 내용이 어긋나지 않는다. start_row 의
+                // 격자 상단은 음수가 되어 조각 상단으로 클램프되고(높이도 그만큼 줄어든다),
+                // 조각 전체 높이는 종전과 같은 `visible_height` 다.
+                let shift = row_y[sr]
+                    + if split.offset_in_grid {
+                        split.offset_within_start
+                    } else {
+                        0.0
+                    };
+                // row_y를 시프트하여 start_row가 0에서 시작하도록 함
+                for y in row_y.iter_mut() {
+                    *y -= shift;
+                }
+                // end_row 이후의 모든 row_y를 캡하여 spanning 셀이 보이는 영역을 초과하지 않도록 함
+                let cap_y = if split.visible_height > 0.0 {
+                    split.visible_height.min(row_y[er])
+                } else {
+                    row_y[er]
+                };
+                for i in er..=row_count {
+                    row_y[i] = cap_y;
+                }
+                // start_row 내부 오프셋: 이미 이전 페이지에 표시된 부분만큼 위로 올림
+                // (offset_in_grid 면 위 시프트가 이미 반영했으므로 내용 추가 이동 없음)
+                let content_off = if split.offset_in_grid {
+                    0.0
+                } else {
+                    split.offset_within_start
+                };
+                (shift, Some((sr, er)), content_off, split.offset_in_grid)
             } else {
-                row_y[er]
+                (0.0, None, 0.0, false)
             };
-            for i in er..=row_count {
-                row_y[i] = cap_y;
-            }
-            // start_row 내부 오프셋: 이미 이전 페이지에 표시된 부분만큼 위로 올림
-            (shift, Some((sr, er)), split.offset_within_start)
-        } else {
-            (0.0, None, 0.0)
-        };
 
         let row_col_x = build_row_col_x(
             table,
@@ -1263,6 +1289,7 @@ impl LayoutEngine {
             split_row_range,
             row_y_shift,
             split_y_offset,
+            split_offset_in_grid,
             clamp_header_negative_para_offset,
             inline_table_flow_y_shift,
             header_footer_padding_compat,
@@ -3832,6 +3859,7 @@ impl LayoutEngine {
         row_filter: Option<(usize, usize)>,
         row_y_shift: f64,
         split_y_offset: f64,
+        split_offset_in_grid: bool,
         clamp_header_negative_para_offset: bool,
         inline_table_flow_y_shift: f64,
         header_footer_padding_compat: bool,
@@ -3882,7 +3910,13 @@ impl LayoutEngine {
             } else {
                 raw_cell_h
             };
-            let content_cell_y = if row_filter.is_some() {
+            // [dupfix 2026-08-31] `split_offset_in_grid` 면 오프셋이 이미 격자(row_y)에
+            // 반영돼 있으므로 내용은 **클램프 전** 격자 좌표(raw_cell_y)를 그대로 쓴다 —
+            // 조각 상단으로 클램프된 start_row 만 그만큼 위에서 시작해 앞 쪽에 이미
+            // 나온 부분이 위로 빠지고, 나머지 행은 격자와 정확히 맞물린다.
+            let content_cell_y = if split_offset_in_grid {
+                raw_cell_y
+            } else if row_filter.is_some() {
                 cell_y - split_y_offset
             } else {
                 cell_y
@@ -5117,49 +5151,72 @@ impl LayoutEngine {
         Some(off)
     }
 
-    /// [rnd30 2026-08-31] 셀 컷 유닛 인덱스 → (중첩 표 행 인덱스, 행 안 오프셋 px).
-    /// 저장 분할(`nested_row_frag_offset`)로 한 행이 유닛 여러 개가 된 경우에도 올바른
-    /// 행/오프셋을 준다. 분할이 없으면 종전과 동일하게 `유닛 인덱스 == 행 인덱스`.
-    pub(crate) fn nested_row_at_unit(
+    /// [dupfix 2026-08-31] 컷 유닛 범위 → **이 문단이 낸** 중첩행 조각 범위.
+    ///
+    /// 반환 `(시작행, 시작행 안 오프셋 px, 끝행(exclusive), 끝행 조각 상한 px)`.
+    /// 끝행 상한이 `Some(x)` 면 마지막 행은 위에서 `x` px 까지만 이 쪽 몫이다 — 아래한글이
+    /// 그 행을 두 쪽에 나눠 저장했고(`nested_row_frag_offset`) 이 쪽이 **앞 조각**인 경우다.
+    /// `None` 반환 = 이 문단은 per-중첩행 유닛을 내지 않았다(이 경로 대상 아님).
+    ///
+    /// ★문단 필터가 핵심이다 — 한 셀에 중첩 표가 둘 이상이면(실측: 연구개발 pi=177 ·
+    /// P-HIS pi=1921 둘 다 셀 안 중첩 표 2개) 유닛의 `nested_row` 만으로는 어느 표의 행인지
+    /// 가릴 수 없다. 유닛을 내는 분기(`cell_units_uncached`)가 **문단당 중첩 표 정확히 1개**를
+    /// 요구하므로, 문단으로 좁히면 모호성이 사라진다. 종전 `cell.paragraphs.len() == 1`
+    /// 게이트는 이 모호성을 셀 전체로 피하려다 다문단 호스트 셀을 통째로 놓쳤다.
+    pub(crate) fn para_nested_cut_rows(
         &self,
         cell: &crate::model::table::Cell,
         table: &crate::model::table::Table,
         styles: &ResolvedStyleSet,
-        unit_idx: usize,
-        nrow: usize,
-    ) -> (usize, f64) {
-        let units = self.cell_units(cell, table, styles);
-        if let Some(u) = units.get(unit_idx) {
-            if let Some(r) = u.nested_row {
-                return (r.min(nrow), u.nested_row_frag_offset);
-            }
-        }
-        let last = units
-            .iter()
-            .take(unit_idx.min(units.len()))
-            .filter_map(|u| u.nested_row)
-            .max();
-        (last.map(|r| (r + 1).min(nrow)).unwrap_or(0), 0.0)
-    }
-
-    /// [rnd30 2026-08-31] 컷 끝 유닛 인덱스 → 중첩 표 끝 행(exclusive).
-    pub(crate) fn nested_row_end_at_unit(
-        &self,
-        cell: &crate::model::table::Cell,
-        table: &crate::model::table::Table,
-        styles: &ResolvedStyleSet,
+        para_idx: usize,
+        start_unit: usize,
         end_unit: usize,
         nrow: usize,
-    ) -> usize {
+    ) -> Option<(usize, f64, usize, Option<f64>)> {
         let units = self.cell_units(cell, table, styles);
-        let hi = end_unit.min(units.len());
-        units
+        let mine = |u: &CellUnit| u.para_idx == para_idx && u.nested_row.is_some();
+        if !units.iter().any(mine) {
+            return None;
+        }
+        let lo = start_unit.min(units.len());
+        let hi = end_unit.min(units.len()).max(lo);
+        // 시작 — 컷 첫 유닛이 이 문단의 중첩행이면 그 행/오프셋 그대로, 아니면 이미 지나간
+        // 중첩행의 다음 행(앞 문단 유닛에 걸린 경우 0).
+        let (start_row, start_off) = units
+            .get(lo)
+            .filter(|u| u.para_idx == para_idx)
+            .and_then(|u| u.nested_row.map(|r| (r.min(nrow), u.nested_row_frag_offset)))
+            .unwrap_or_else(|| {
+                let last = units[..lo]
+                    .iter()
+                    .filter(|u| mine(u))
+                    .filter_map(|u| u.nested_row)
+                    .max();
+                (last.map(|r| (r + 1).min(nrow)).unwrap_or(0), 0.0)
+            });
+        // 끝 — 컷 안 마지막 중첩행 유닛. 바로 뒤에 같은 행의 조각이 더 있으면 이 쪽은
+        // 그 행의 앞 조각까지만이므로 조각 경계를 상한으로 돌려준다.
+        let mut end_row = start_row;
+        let mut end_cap = None;
+        if let Some(last_idx) = units[..hi]
             .iter()
-            .take(hi)
-            .filter_map(|u| u.nested_row)
-            .max()
-            .map(|r| (r + 1).min(nrow))
-            .unwrap_or(0)
+            .enumerate()
+            .rev()
+            .find(|(_, u)| mine(u))
+            .map(|(i, _)| i)
+        {
+            let r = units[last_idx].nested_row.unwrap_or(0);
+            end_row = (r + 1).min(nrow);
+            if let Some(next) = units.get(last_idx + 1) {
+                if next.para_idx == para_idx
+                    && next.nested_row == Some(r)
+                    && next.nested_row_frag_offset > 0.5
+                {
+                    end_cap = Some(next.nested_row_frag_offset);
+                }
+            }
+        }
+        Some((start_row, start_off, end_row.max(start_row), end_cap))
     }
 
     /// [Task #1949] `cell_units_uncached` 의 메모이즈 래퍼. 거대 셀이 RowBreak 로
@@ -7847,6 +7904,7 @@ impl LayoutEngine {
             // border wraps only that tail line and the following paragraph in
             // the host cell starts below it.
             offset_within_start,
+            offset_in_grid: false,
         })
     }
 

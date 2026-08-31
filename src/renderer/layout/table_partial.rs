@@ -410,20 +410,6 @@ impl LayoutEngine {
             };
             let line_ranges: Option<Vec<(usize, usize)>> = cut_units
                 .map(|(su, eu)| self.cell_line_ranges_from_cut(cell, table, styles, su, eu));
-            // [Task #1073] 이 셀이 per-중첩행 분해 대상(단일 문단 + 가시 텍스트 없음 + 단일
-            // 중첩 표 2행+)이면 cut 유닛 인덱스가 곧 중첩행 범위 → 렌더 NestedTableSplit 에
-            // start_row 로 전달(연속 페이지가 중첩행 0부터 재렌더되는 결함 정정).
-            let nested_cut_range: Option<(usize, usize)> = cut_units.filter(|_| {
-                cell.paragraphs.len() == 1
-                    && cell.paragraphs[0].text.trim().is_empty()
-                    && cell.paragraphs[0]
-                        .controls
-                        .iter()
-                        .filter(|c| matches!(c, crate::model::control::Control::Table(_)))
-                        .count()
-                        == 1
-            });
-
             // 셀 내 텍스트 높이 (분할 행이면 줄 범위 내만 계산)
             // spacing_before: 셀 첫 문단 제외, spacing_after: 셀 마지막 문단 제외
             let split_para_count = cell.paragraphs.len();
@@ -1204,7 +1190,17 @@ impl LayoutEngine {
                                 // calc_nested_split_rows 로 행 범위를 필터한다.
                                 {
                                     // 중첩 표가 셀 가용 공간을 초과하면 행 범위 필터 적용
-                                    let nested_y = if has_preceding_text {
+                                    // [dupfix 2026-08-31] 배치 축은 "앞에 **가시 텍스트**가
+                                    // 있었나"가 아니라 "셀 흐름이 이미 전진했나"다. para_y 는
+                                    // inner_area.y(=text_y_start)에서 출발하므로 그보다 아래면
+                                    // 앞 문단이 이미 자리를 차지했다는 뜻이고, 글자 없이 그림만
+                                    // 있는 문단도 여기에 걸린다 — 종전 술어는 그런 사다리를
+                                    // 통째로 건너뛰어 셀 상단에 겹쳐 그렸다(실측 P-HIS pi=2025
+                                    // p.180: 사다리 407.4px, 조직도 그림과 겹침). 새 임계 없음 —
+                                    // 0.5px 는 이 파일이 이미 쓰는 반올림 잡음 폭이다.
+                                    let nested_y = if has_preceding_text
+                                        || para_y > inner_area.y + 0.5
+                                    {
                                         para_y
                                     } else {
                                         inner_area.y
@@ -1253,6 +1249,33 @@ impl LayoutEngine {
                                         height: available_h,
                                     };
 
+                                    // [dupfix 2026-08-31] 이 문단이 낸 per-중첩행 유닛에서
+                                    // 컷의 행 조각을 읽는다(문단 스코프 — 셀 안 중첩 표가
+                                    // 여럿이어도 모호하지 않다). None = 이 문단은 행 단위로
+                                    // 쪼개지지 않았다 → 아래 폴백.
+                                    //
+                                    // ★발동 조건은 **아래한글이 그 행을 두 쪽에 나눠 저장했다**는
+                                    // 파일 증언(`nested_row_frag_offset`)이 있을 때로 한정한다.
+                                    // 증언 없는 행 경계 조각까지 이 경로로 넘기면, 페이지네이터
+                                    // 컷과 렌더 조각 기하가 어긋나는 자리에서 종전 폴백이
+                                    // "다음 쪽 통째 재렌더"로 가려 주던 내용이 그대로 소실된다
+                                    // (실측 연구개발 p.7 표머리 6줄 · p.9 표머리 15줄).
+                                    let nested_cut_rows = cut_units
+                                        .and_then(|(su, eu)| {
+                                            self.para_nested_cut_rows(
+                                                cell,
+                                                table,
+                                                styles,
+                                                cp_idx,
+                                                su,
+                                                eu,
+                                                nested_table.row_count as usize,
+                                            )
+                                        })
+                                        .filter(|(_, soff, _, ecap)| {
+                                            *soff > 0.5 || ecap.is_some()
+                                        });
+
                                     // 중첩 표가 가용 공간을 초과하면 NestedTableSplit 적용
                                     let split_info =
                                         if let Some(split) = mixed_nested_split.as_ref() {
@@ -1262,11 +1285,18 @@ impl LayoutEngine {
                                                 visible_height: split.visible_height,
                                                 flow_height: split.flow_height,
                                                 offset_within_start: split.offset_within_start,
+                                                offset_in_grid: split.offset_in_grid,
                                             })
-                                        } else if let Some((su, eu)) = nested_cut_range {
-                                            // [Task #1073] 페이지네이션 컷(중첩행 범위)으로 직접
-                                            // NestedTableSplit 구성 — 연속 페이지가 start_row 부터
-                                            // 렌더(available_h 휴리스틱의 row0 재렌더 결함 정정).
+                                        } else if let Some((sr, soff, cut_er, ecap)) =
+                                            nested_cut_rows
+                                        {
+                                            // [Task #1073 / dupfix 2026-08-31] 페이지네이션 컷이
+                                            // 정한 중첩행 조각을 그대로 그린다 — 시작 행·행 안
+                                            // 오프셋·끝 조각 상한 전부 파일 저장 배치가 정본이다.
+                                            // 종전에는 이 경로가 단일 문단 셀에서만 열려, 다문단
+                                            // 호스트 셀은 offset 0 폴백으로 떨어져 **연속 쪽이 늘
+                                            // 중첩행 0부터 다시 그렸다**(실측: 연구개발 p.27 9줄 ·
+                                            // P-HIS p.164 35줄 · p.181 19줄 중복).
                                             let ncol = nested_table.col_count as usize;
                                             let nrow = nested_table.row_count as usize;
                                             let nrow_heights = self.resolve_row_heights(
@@ -1281,30 +1311,37 @@ impl LayoutEngine {
                                                 nested_table.cell_spacing as i32,
                                                 self.dpi,
                                             );
-                                            // [rnd30 2026-08-31] 저장 분할로 한 행이 유닛
-                                            // 여러 개가 될 수 있으므로 유닛 인덱스를 행
-                                            // 인덱스로 환산한다(분할 없으면 종전과 동일).
-                                            let (start_row, offset_within_start) = self
-                                                .nested_row_at_unit(
-                                                    cell, table, styles, su, nrow,
-                                                );
-                                            let end_row = self.nested_row_end_at_unit(
-                                                cell, table, styles, eu, nrow,
-                                            );
-                                            let mut vis_h = 0.0;
-                                            for r in start_row..end_row {
-                                                vis_h += nrow_heights[r];
-                                                if r + 1 < end_row {
-                                                    vis_h += ncs;
-                                                }
+                                            let mut row_y = vec![0.0f64; nrow + 1];
+                                            for i in 0..nrow {
+                                                row_y[i + 1] = row_y[i]
+                                                    + nrow_heights[i]
+                                                    + if i + 1 < nrow { ncs } else { 0.0 };
                                             }
-                                            let vis_h = (vis_h - offset_within_start).max(0.0);
+                                            let sr = sr.min(nrow);
+                                            // 끝 행은 **컷이 정본**이다 — 가용 공간으로 더
+                                            // 줄이면 그 행들은 다음 쪽 컷에도 없어 통째로
+                                            // 사라진다(옛 폴백은 다음 쪽이 0부터 다시 그려
+                                            // 그 소실을 중복으로 가리고 있었다).
+                                            let end_row = cut_er.max(sr).min(nrow);
+                                            // 마지막 행이 저장 분할의 앞 조각이면 그 지점까지.
+                                            let end_px = if end_row > sr {
+                                                ecap.map(|c| row_y[end_row - 1] + c)
+                                                    .unwrap_or(row_y[end_row])
+                                            } else {
+                                                row_y[end_row]
+                                            };
+                                            // 조각 높이 = (그릴 행 전체) − (앞 쪽이 이미 쓴 몫).
+                                            // `offset_in_grid` 로 격자를 함께 올리므로
+                                            // 이 값이 곧 시프트된 격자의 마지막 y 이고,
+                                            // layout_table 의 cap 이 행을 자르지 않는다.
+                                            let vis_h = (end_px - row_y[sr] - soff).max(0.0);
                                             Some(NestedTableSplit {
-                                                start_row,
+                                                start_row: sr,
                                                 end_row,
                                                 visible_height: vis_h,
                                                 flow_height: vis_h,
-                                                offset_within_start,
+                                                offset_within_start: soff,
+                                                offset_in_grid: true,
                                             })
                                         } else if nested_h > available_h + 0.5 {
                                             let ncol = nested_table.col_count as usize;
