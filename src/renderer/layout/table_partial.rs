@@ -1254,26 +1254,58 @@ impl LayoutEngine {
                                     // 여럿이어도 모호하지 않다). None = 이 문단은 행 단위로
                                     // 쪼개지지 않았다 → 아래 폴백.
                                     //
-                                    // ★발동 조건은 **아래한글이 그 행을 두 쪽에 나눠 저장했다**는
-                                    // 파일 증언(`nested_row_frag_offset`)이 있을 때로 한정한다.
-                                    // 증언 없는 행 경계 조각까지 이 경로로 넘기면, 페이지네이터
-                                    // 컷과 렌더 조각 기하가 어긋나는 자리에서 종전 폴백이
-                                    // "다음 쪽 통째 재렌더"로 가려 주던 내용이 그대로 소실된다
-                                    // (실측 연구개발 p.7 표머리 6줄 · p.9 표머리 15줄).
+                                    // 발동은 **증거가 있을 때만** — 네 항 전부 이미 계산된 값이고
+                                    // 새 임계·비율·보정계수는 하나도 없다(③④는 정수 인덱스의
+                                    // 대소 판정이다).
+                                    //   ① `soff > 0.5` 파일 증언: 아래한글이 그 행 **안**을 갈랐다.
+                                    //   ② `ecap`       파일 증언: 이 쪽은 그 행의 앞 조각까지다.
+                                    //   ③ `sr > 0`     컷 증언: 앞 쪽이 행 0..sr 을 **이미 소비했다**.
+                                    //   ④ `er > sr && er < nrow`  컷 증언: 이 쪽 몫은 행 er 에서 끝난다.
+                                    //
+                                    // ★③④는 반드시 **짝**이다. ③만 넣으면 뒤 조각의 중복은
+                                    // 사라지지만 앞 조각이 여전히 폴백으로 가 `available_h` 로
+                                    // 잘리므로 **중복이 소실로 바뀐다**(실측 P-HIS p.71: 중첩행 0
+                                    // 이 59.8px 인데 44.8px 로 잘려 3줄 중 2줄만 그려진다).
+                                    // ④가 앞 조각도 같은 컷 경로로 보내면 `vis_h` 가 행 통째가
+                                    // 되어 자를 이유 자체가 사라진다.
+                                    //
+                                    // 종전에는 ①② 뿐이라, 컷이 중첩 표의 **행 경계**에 깨끗이
+                                    // 떨어지는 흔한 경우(그때 `soff` 는 구조상 0.0 이고 끝 조각이면
+                                    // `ecap` 도 None)가 통째로 폴백
+                                    // (`calc_nested_split_rows(offset=0)`)으로 떨어져 **연속 쪽이
+                                    // 중첩행 0부터 다시 그렸다** — 실측 FHIR p.22→24 34줄 ·
+                                    // P-HIS p.71→72 2줄 · BTL시설 p.45→46 2줄.
+                                    //
+                                    // ★③④에만 걸리는 안전 게이트 `break_pressed` — 아래한글이
+                                    // 이 중첩 표의 어느 행 앞에서 쪽을 갈랐다고 저장했는데
+                                    // (`hard_break_before`) 그 자리가 이 조각의 시작이 아니면,
+                                    // 조판이 그 증언을 눌러 그 행을 앞 쪽으로 끌어온 것이다.
+                                    // 그런 앞 쪽은 그 행을 온전히 그릴 공간이 있다는 보장이
+                                    // 없고(실측 연구개발 p.8 = 1.4pt · P-HIS p.71 = 3줄 중 2줄),
+                                    // 종전 폴백의 "다음 쪽 통째 재렌더"가 그 자리를 가려 주고
+                                    // 있었다. 그래서 눌린 자리에서는 마스크를 유지한다.
+                                    // ①②(파일이 직접 그 행을 갈랐다는 증언)는 이 게이트와
+                                    // 무관하게 종전 그대로 동작한다.
+                                    let nrow_total = nested_table.row_count as usize;
+                                    let break_pressed = cut_units
+                                        .map(|(su, _)| {
+                                            self.para_nested_run_break_pressed(
+                                                cell, table, styles, cp_idx, su,
+                                            )
+                                        })
+                                        .unwrap_or(false);
                                     let nested_cut_rows = cut_units
                                         .and_then(|(su, eu)| {
                                             self.para_nested_cut_rows(
-                                                cell,
-                                                table,
-                                                styles,
-                                                cp_idx,
-                                                su,
-                                                eu,
-                                                nested_table.row_count as usize,
+                                                cell, table, styles, cp_idx, su, eu, nrow_total,
                                             )
                                         })
-                                        .filter(|(_, soff, _, ecap)| {
-                                            *soff > 0.5 || ecap.is_some()
+                                        .filter(|(sr, soff, er, ecap)| {
+                                            *soff > 0.5
+                                                || ecap.is_some()
+                                                || (!break_pressed
+                                                    && (*sr > 0
+                                                        || (*er > *sr && *er < nrow_total)))
                                         });
 
                                     // 중첩 표가 가용 공간을 초과하면 NestedTableSplit 적용

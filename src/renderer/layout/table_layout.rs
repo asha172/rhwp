@@ -2583,6 +2583,9 @@ impl LayoutEngine {
         row_filter: Option<(usize, usize)>,
         row_y: &[f64],
         effective_valign: VerticalAlign,
+        // [nest2 2026-08-31] 되감긴 저장 vpos 를 편 문단별 첫 seg vpos.
+        // `None` = 종전과 완전히 같은 원시 vpos 경로.
+        unwrapped_para_vpos: Option<&[i32]>,
         v: HorizontalCellVars,
     ) {
         let HorizontalCellVars {
@@ -2669,11 +2672,17 @@ impl LayoutEngine {
                             .get(para.para_shape_id as usize)
                             .map(|s| s.spacing_before)
                             .unwrap_or(0.0);
+                        // [nest2 2026-08-31] 되감긴 저장 vpos 는 **펴서** 앵커한다.
+                        // 되감김 증언이 없는 셀(대다수)은 `None` 이라 원시 vpos 그대로다.
+                        let anchor_vpos = unwrapped_para_vpos
+                            .and_then(|v| v.get(cp_idx).copied())
+                            .filter(|v| *v >= 0)
+                            .unwrap_or(first_seg.vertical_pos);
                         let anchored_y = cell_para_line_anchor_y(
                             text_y_start,
                             content_cell_y,
                             pad_top,
-                            first_seg.vertical_pos,
+                            anchor_vpos,
                             self.dpi,
                             use_top_vpos_anchor,
                         );
@@ -4235,6 +4244,15 @@ impl LayoutEngine {
                     row_filter,
                     row_y,
                     effective_valign,
+                    // [nest2 2026-08-31] 중첩 표 셀의 되감긴 저장 vpos 펴기.
+                    // 최상위 표(depth==0)는 대상 아님 —
+                    // `should_absorb_midpage_saved_vpos_reset` 가 따로 다룬다.
+                    if depth > 0 {
+                        self.nested_cell_unwrapped_para_vpos(table, cell, r)
+                    } else {
+                        None
+                    }
+                    .as_deref(),
                     HorizontalCellVars {
                         cell_idx,
                         r,
@@ -5149,6 +5167,105 @@ impl LayoutEngine {
             }
         }
         Some(off)
+    }
+
+    /// [nest2 2026-08-31] **되감긴 저장 vpos 를 편(unwrap)** 문단별 첫 seg vpos.
+    ///
+    /// 왜 필요한가 — 아래한글은 중첩 표 셀 안에서 자기 쪽 경계를 `vertical_pos` 를 0 으로
+    /// **되돌려** 저장한다. 그래서 원시 좌표가 **단조가 아니고**, 리셋 앞뒤 줄이 수치상 같은
+    /// 띠를 차지한다. 배치가 원시 좌표를 그대로 쓰면
+    ///   · 앞 조각(격자 미시프트, cap = 리셋 지점) → 양쪽이 다 들어와 **겹쳐 그려지고**
+    ///   · 뒤 조각(격자를 그만큼 위로 시프트) → 양쪽이 다 본문 위로 밀려 **잘려 나간다**
+    /// (실측 연구개발계획서 p.26: 5줄 자리에 10줄이 겹쳐 판독 불가, p.27 은 2줄만 남음).
+    ///
+    /// 술어와 더하는 폭은 `nested_row_stored_split_offset` 이 `split_hu` 를 잡을 때 쓰는
+    /// **바로 그것**이다(`seg.vertical_pos < prev_end` / `base += prev_end`) — 새 임계·비율·
+    /// 보정계수 0개. 되감기 폭은 고르는 게 아니라 **파일이 스스로 증언한 값**이다.
+    ///
+    /// 발동은 그 함수가 `Some` 인 중첩행에 한정한다(첫 문단 vpos==0 · 구현속성 세그 없음 ·
+    /// 리셋 앞뒤 양쪽에 실글자 · 셀 여럿이면 ±1.0px 합의 · 리셋 없는 셀은 그 전에 내용 종료).
+    /// 최상위 표 행은 대상이 아니다 — 그쪽은 `should_absorb_midpage_saved_vpos_reset` 이
+    /// 의도적으로 다르게 다룬다.
+    ///
+    /// 반환: 문단별 편 좌표 first vpos(HWPUNIT). 되감김이 없거나 행이 증언 대상이 아니면 `None`
+    /// (그러면 호출부는 종전과 **완전히 같은** 원시 vpos 경로로 간다).
+    fn nested_cell_unwrapped_para_vpos(
+        &self,
+        nt: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        ri: usize,
+    ) -> Option<Vec<i32>> {
+        // 값싼 선행 판정 — 이 셀 자체에 되감김이 없으면 행 전수 스캔조차 하지 않는다.
+        let mut prev_end: i32 = 0;
+        let mut has_rewind = false;
+        for p in &cell.paragraphs {
+            for seg in &p.line_segs {
+                if prev_end > 0 && seg.vertical_pos >= 0 && seg.vertical_pos < prev_end {
+                    has_rewind = true;
+                    break;
+                }
+                prev_end = seg.vertical_pos + seg.line_height;
+            }
+            if has_rewind {
+                break;
+            }
+        }
+        if !has_rewind {
+            return None;
+        }
+        // 행 단위 증언 게이트(정본 술어 재사용).
+        self.nested_row_stored_split_offset(nt, ri)?;
+        let mut base: i32 = 0;
+        let mut prev_end: i32 = 0;
+        let mut out: Vec<i32> = Vec::with_capacity(cell.paragraphs.len());
+        for p in &cell.paragraphs {
+            let mut first: Option<i32> = None;
+            for seg in &p.line_segs {
+                if prev_end > 0 && seg.vertical_pos >= 0 && seg.vertical_pos < prev_end {
+                    base += prev_end;
+                }
+                if first.is_none() {
+                    first = Some(base + seg.vertical_pos);
+                }
+                prev_end = seg.vertical_pos + seg.line_height;
+            }
+            out.push(first.unwrap_or(-1));
+        }
+        Some(out)
+    }
+
+    /// [nest2 2026-08-31] 이 문단의 중첩행 유닛 중 **아래한글이 그 앞에서 쪽을 갈랐다**고
+    /// 저장한 자리(`hard_break_before`)가 있는데 그 자리가 이 조각의 시작이 **아닌** 경우 참.
+    ///
+    /// 뜻 — 조판의 `relaxed_hard_break` 완화(`RowBreak` 표 + 열 ≤2 또는 행 >5)가 그 증언을
+    /// **눌러** 그 행을 앞 쪽으로 끌어왔다는 것이다. 그런 앞 쪽은 그 행을 온전히 그릴 공간이
+    /// 있다는 보장이 없다 — 실측: 연구개발계획서 p.8 은 그 행에 **1.4pt** 밖에 못 줬고
+    /// (표머리 4칸 + 6줄 소실), P-HIS p.71 도 3줄 중 2줄만 그렸다(2줄 소실). 종전 폴백의
+    /// "다음 쪽 통째 재렌더"가 바로 그 자리를 **가려 주고** 있었다.
+    ///
+    /// 그러므로 증언이 눌린 자리에서는 컷을 정본으로 삼지 않고 종전 폴백(마스크)을 유지한다.
+    /// 이것은 임계가 아니라 **파일 증언 하나의 참/거짓**이다(새 상수 0개). 눌리지 않은
+    /// 자리 — hb 가 아예 없거나 hb 자리가 곧 조각 시작인 자리 — 는 영향받지 않는다.
+    ///
+    /// 실측 폭(42문서 전수, 중첩행 유닛에 hb 보유): 연구개발·분만·P-HIS·분당서울대 4문서
+    /// (hwp/hwpx 각 2건, 전부 `nr0`). FHIR·BTL시설은 hb 가 없어 새 경로를 그대로 탄다.
+    pub(crate) fn para_nested_run_break_pressed(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        para_idx: usize,
+        start_unit: usize,
+    ) -> bool {
+        self.cell_units(cell, table, styles)
+            .iter()
+            .enumerate()
+            .any(|(i, u)| {
+                u.para_idx == para_idx
+                    && u.nested_row.is_some()
+                    && u.hard_break_before
+                    && i != start_unit
+            })
     }
 
     /// [dupfix 2026-08-31] 컷 유닛 범위 → **이 문단이 낸** 중첩행 조각 범위.
