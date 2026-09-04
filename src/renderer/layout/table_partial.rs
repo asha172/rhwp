@@ -942,9 +942,69 @@ impl LayoutEngine {
                                         // 같으므로 #2071 표본의 동작은 그대로 보존된다.
                                         // Center/Bottom 은 셀 전체 기준이 맞아 건드리지 않는다.
                                         match effective_align {
-                                            VerticalAlign::Top => anchor_y.max(content_top) + v_off,
+                                            // [겹침 잔여 · 쪽 나뉜 표] 저장 vpos 는 한컴 흐름 좌표라,
+                                            // rhwp 흐름이 그보다 아래로 밀려 있으면 그 자리에는 이미
+                                            // 글이 놓여 있다. 실측 사업수행계획서 10쪽: 같은 셀 앞쪽
+                                            // 자리차지 그림 뒤에 rhwp 가 앵커 문단 줄높이(13.00px)를
+                                            // 한 번 더 얹어 뒤 문단이 18.00px 내려갔는데(캡션
+                                            // 372.68~383.17px) 그림만 저장 vpos 자리(377.20px)에 놓여
+                                            // 캡션을 52% 덮었다. 한컴 저장 좌표(캡션 27928HU · 그림
+                                            // 29328+843=30171HU)로는 겹침이 없다 — 그림 자리는 맞고
+                                            // 글이 밀린 것이라, 그림도 흐름 자리로 함께 내린다.
+                                            // 내린 자리는 흐름이 이미 예약해 둔 띠
+                                            // [앵커줄, 앵커줄+줄높이+vOffset+그림높이] 안이라
+                                            // 아래 글과도 겹치지 않는다(그림 하단 <= 다음 줄 상단).
+                                            // 셋으로 좁힌다 — (1) 흐름이 저장보다 아래일 때만,
+                                            // (2) 앵커 문단이 빈 줄일 때만(글이 있으면 그림이 자기 줄
+                                            // 글을 덮는다), (3) 내려도 셀 콘텐츠 박스 안일 때만(넘침
+                                            // 게이트 악화 방지 — 셀 테두리보다 아래로 못 간다).
+                                            // #2071 표본은 저장==흐름==content_top 이라 무영향.
+                                            // table_layout.rs(통짜 표)에는 옮기지 않는다 — 그쪽은 같은
+                                            // 자리에 displaced_empty_line_para 갈래가 있어 조건이 겹치고
+                                            // (#2226 오라클과 충돌), 실측 근거는 쪽 나뉜 표 1건뿐이다.
+                                            VerticalAlign::Top => {
+                                                let stored_top = anchor_y.max(content_top);
+                                                let flowed_top = para_y_before_compose;
+                                                let fits_in_cell = flowed_top + v_off + pic_h
+                                                    <= content_top + inner_height + 0.5;
+                                                if flowed_top > stored_top
+                                                    && para.text.trim().is_empty()
+                                                    && fits_in_cell
+                                                {
+                                                    flowed_top + v_off
+                                                } else {
+                                                    stored_top + v_off
+                                                }
+                                            }
                                             VerticalAlign::Center => {
-                                                content_top + (inner_height - pic_h + v_off) / 2.0
+                                                // [겹침] 셀 중앙 공식은 "그림이 셀 콘텐츠의
+                                                // 전부"일 때만 맞다 — #2071 오라클 표본 3개
+                                                // (samples/ta-pic-*.hwpx)의 그림 6개가 전부
+                                                // 앵커 lineseg vertical_pos==0 이라
+                                                // anchor_y == content_top 이다. 앞에 글이
+                                                // 쌓여 앵커가 밀렸고(anchor_y > content_top)
+                                                // 그림이 그 문단 **아래**(vOffset>0)로 가야
+                                                // 하면, 높이 측정기는 그림 자리를 본문 아래로
+                                                // 잡아 셀을 키워 두는데 중앙 공식은 그림을
+                                                // 이미 조판된 글 위로 끌어올린다 — 재는 기준과
+                                                // 놓는 기준이 다르다(실측 FHIR팀 31쪽: 맞는
+                                                // 자리 529.03 인데 중앙 공식 397.83 이 본문
+                                                // 4줄을 덮었다). 아래로만 미는 하한이라
+                                                // vertical_pos==0 표본과 vOffset<=0 은 무영향.
+                                                // ★상한: 셀 노드는 clip:true 라 셀 밖으로
+                                                // 밀면 **잘린다** — 근거 밖으로 넓혔다가
+                                                // IN_FRONT_OF_TEXT 사각형이 44.5px 잘렸던
+                                                // 것과 같은 부류의 함정이다.
+                                                let centered = content_top
+                                                    + (inner_height - pic_h + v_off) / 2.0;
+                                                if anchor_y > content_top && v_off > 0.0 {
+                                                    let cell_floor = (content_top + inner_height
+                                                        - pic_h)
+                                                        .max(centered);
+                                                    centered.max(anchor_y + v_off).min(cell_floor)
+                                                } else {
+                                                    centered
+                                                }
                                             }
                                             VerticalAlign::Bottom => {
                                                 content_top + inner_height - pic_h - v_off

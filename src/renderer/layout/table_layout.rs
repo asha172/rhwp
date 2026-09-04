@@ -1690,6 +1690,7 @@ impl LayoutEngine {
             let mut rh = mt.row_heights.clone();
             rh.resize(row_count, hwpunit_to_px(400, self.dpi));
             if fit_common_height {
+                self.reclaim_stored_advance_shortfall(table, &mut rh);
                 self.fit_row_heights_to_common_height(table, &mut rh);
             }
             return rh;
@@ -1871,6 +1872,62 @@ impl LayoutEngine {
             self.fit_row_heights_to_common_height(table, &mut row_heights);
         }
         row_heights
+    }
+
+    /// [겹침] 저장 LINE_SEG 의 `textheight` 가 `vertsize` 보다 큰 줄은, 파일 자신이 그 줄에서
+    /// `textheight + spacing` 만큼 내려가 다음 줄을 놓았다 — `vertpos` 사다리가 증거다
+    /// (분만취약지 hwpx 제목줄 실측: vertsize=950 / textheight=1233 / spacing=368 인데 다음
+    /// 줄 vertpos 는 +1601 = 1233+368). 렌더도 그 진행을 따르지만
+    /// (`corrected_line_metrics_for_source` 가 글자크기x줄간격으로 1233 을 돌려준다), 셀
+    /// 높이 측정(`height_measurer` 2-c)은 `vertsize` 만 더하므로 병합 셀이 그 차이만큼 짧게
+    /// 잡힌다. 짧게 잡힌 몫은 바로 아래 `fit_row_heights_to_common_height` 에서 **마지막
+    /// 행**으로 흘러가, 장식 테두리 표의 바닥 행(선언 283HU)이 부풀며 본문 마지막 줄을
+    /// 덮었다 (분만취약지 40·75쪽 hwpx / 41·76쪽 hwp: 제목줄 5개 x (1233-950) = 1415HU
+    /// 부족 -> 바닥 행 283HU -> 1698HU. 렌더 PDF 실측 확인).
+    ///
+    /// 그래서 그 몫을 **마지막 행으로 흘러갈 잔여 안에서만** 병합 셀의 마지막 걸침 행에
+    /// 되돌린다. 행 합은 어차피 바로 뒤에서 선언 높이로 맞춰지므로 표 전체 높이와 `y_end`
+    /// 는 그대로이고(조판·쪽수·넘침 불변), 바뀌는 것은 렌더 시 행 분배뿐이다.
+    ///
+    /// 코퍼스 97문서 전수 실측(2026-09-04): `textheight > vertsize` 인 저장 줄은 이
+    /// 문서(hwp·hwpx 각 77줄)에만 있고 나머지 95문서는 0줄이라 그 밖에서는 항등이다.
+    fn reclaim_stored_advance_shortfall(
+        &self,
+        table: &crate::model::table::Table,
+        row_heights: &mut [f64],
+    ) {
+        let target = hwpunit_to_px(table.common.height as i32, self.dpi);
+        if target <= 0.0 || row_heights.is_empty() {
+            return;
+        }
+        let mut residual = target - row_heights.iter().sum::<f64>();
+        if residual <= 0.5 {
+            return;
+        }
+        let row_count = row_heights.len();
+        for cell in &table.cells {
+            let r = cell.row as usize;
+            let span = cell.row_span as usize;
+            if span < 2 || r + span > row_count || cell.text_direction != 0 {
+                continue;
+            }
+            let extra: f64 = cell
+                .paragraphs
+                .iter()
+                .filter(|p| !p.text.is_empty())
+                .flat_map(|p| p.line_segs.iter())
+                .filter(|ls| ls.tag & 0x8000_0000 == 0 && ls.text_height > ls.line_height)
+                .map(|ls| hwpunit_to_px(ls.text_height - ls.line_height, self.dpi))
+                .sum();
+            let give = extra.min(residual);
+            if give > 0.0 {
+                row_heights[r + span - 1] += give;
+                residual -= give;
+                if residual <= 0.5 {
+                    return;
+                }
+            }
+        }
     }
 
     fn fit_row_heights_to_common_height(
@@ -3087,11 +3144,39 @@ impl LayoutEngine {
                                 // anchor_y 는 vertical_pos==0 이면 content_top 과 같으므로
                                 // #2071 표본 동작은 보존된다. displaced_empty_line_para 갈래도
                                 // anchor_y == content_top 이라 무영향.
-                                // Center/Bottom 은 #2071 오라클이 직접 측정한 자리라 안 건드린다.
+                                // Bottom 은 #2071 오라클이 직접 측정한 자리라 안 건드린다.
                                 match effective_valign {
                                     VerticalAlign::Top => anchor_y.max(content_top) + v_off,
                                     VerticalAlign::Center => {
-                                        content_top + (inner_height - pic_h + v_off) / 2.0
+                                        // [겹침] 셀 중앙 공식은 "그림이 셀 콘텐츠의 전부"일 때만
+                                        // 맞다 — #2071 오라클 표본 3개(samples/ta-pic-*.hwpx)
+                                        // 를 열어 보면 그림 6개가 전부 앵커 lineseg
+                                        // vertical_pos==0 이라 anchor_y == content_top 이다.
+                                        // 앞에 글이 쌓여 앵커 문단이 밀려 있고(anchor_y >
+                                        // content_top) 그림이 그 문단 **아래**(vOffset>0)에
+                                        // 놓이길 원하면, 높이 측정기는 그림 자리를 본문 아래로
+                                        // 잡아 셀을 키워 두는데(height_measurer.rs 의
+                                        // non_inline_control_flow_height) 중앙 공식은 그림을
+                                        // 이미 조판된 글 위로 끌어올린다 — 재는 기준과 놓는
+                                        // 기준이 다르다. (실측 FHIR팀 인력투입산정 31쪽:
+                                        // 앵커 vpos=32040HU + vOffset=7702HU → 529.03 이 맞는
+                                        // 자리인데 중앙 공식은 397.83 으로 본문 4줄을 덮었다.)
+                                        // 아래로만 미는 하한이라 vertical_pos==0 인 #2071
+                                        // 표본과 vOffset<=0(앵커 위로 띄우려는 의도)은 무영향.
+                                        let centered =
+                                            content_top + (inner_height - pic_h + v_off) / 2.0;
+                                        if anchor_y > content_top && v_off > 0.0 {
+                                            // ★상한: 셀 밖으로는 밀지 않는다. 셀 노드는
+                                            // clip:true 라 넘치면 **잘린다** — 근거 밖으로
+                                            // 넓혔다가 IN_FRONT_OF_TEXT 사각형이 클립 밖
+                                            // 44.5px 잘렸던 것과 같은 부류의 함정이다.
+                                            // 하한(centered)보다 위로는 절대 안 올라간다.
+                                            let cell_floor =
+                                                (content_top + inner_height - pic_h).max(centered);
+                                            centered.max(anchor_y + v_off).min(cell_floor)
+                                        } else {
+                                            centered
+                                        }
                                     }
                                     VerticalAlign::Bottom => {
                                         content_top + inner_height - pic_h - v_off

@@ -227,7 +227,13 @@ fn parse_master_page_start(e: &quick_xml::events::BytesStart, master_page: &mut 
         master_page.replace_base = page_duplicate == Some(false);
         master_page.overlap = true;
     }
+    // OPTIONAL_PAGE('특정 쪽' 바탕쪽)도 LAST_PAGE 와 같은 저장 관례를 따른다:
+    // pageDuplicate="0"(겹치게 하기 끔)인데도 overlap bit 가 켜진 채 저장되지만,
+    // 렌더링 의미는 그 쪽의 홀/짝 바탕쪽을 '대체'하는 것이다(한컴 동작 — #1098 의 LAST_PAGE 와 동일).
+    // replace_base 를 세우지 않으면 홀/짝 바탕쪽과 이 바탕쪽이 둘 다 적용되어
+    // 나중에 그린 전지 배경 그림이 앞서 그린 머리말 글자를 덮고 쪽번호가 중복된다.
     if is_optional_page {
+        master_page.replace_base = page_duplicate == Some(false);
         master_page.overlap = true;
     }
     master_page.ext_flags = u16::from(master_page.overlap)
@@ -7098,7 +7104,8 @@ mod tests {
         assert_eq!(optional_page.apply_to, HeaderFooterApply::Both);
         assert!(optional_page.is_extension);
         assert!(optional_page.overlap);
-        assert!(!optional_page.replace_base);
+        // pageDuplicate="0" = 겹치게 하기 꺼짐 → 홀/짝 바탕쪽을 대체 (LAST_PAGE 와 같은 규약)
+        assert!(optional_page.replace_base);
         assert_eq!(optional_page.ext_flags, 0x0007);
     }
 
@@ -7148,7 +7155,7 @@ mod tests {
         assert_eq!(master_page.apply_to, HeaderFooterApply::Both);
         assert!(master_page.is_extension);
         assert!(master_page.overlap);
-        assert!(!master_page.replace_base);
+        assert!(master_page.replace_base);
         assert_eq!(master_page.ext_flags, 0x0007);
         assert_eq!(master_page.hwpx_page_number, Some(4));
         assert_eq!(master_page.raw_list_header.len(), 34);

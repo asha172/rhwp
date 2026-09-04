@@ -33,15 +33,17 @@ fn master_page_type_str(mp: &MasterPage) -> &'static str {
     }
 }
 
-/// pageDuplicate 문자열 (parser 의 역). LAST_PAGE 는 replace_base 면 "0", 그 외 overlap 기준.
+/// pageDuplicate 문자열 (parser 의 역).
+/// 확장 바탕쪽(LAST_PAGE·OPTIONAL_PAGE)은 replace_base 면 "0", 그 외에는 overlap 기준.
 fn page_duplicate_str(mp: &MasterPage) -> &'static str {
-    if mp.is_extension && mp.ext_flags & 0x04 == 0 {
-        // LAST_PAGE
-        if mp.replace_base {
-            "0"
-        } else {
-            "1"
-        }
+    if mp.is_extension && mp.replace_base {
+        // LAST_PAGE / OPTIONAL_PAGE 의 '대체' 저장형.
+        // 파서가 pageDuplicate="0" 을 replace_base 로 받았으므로 그대로 되돌린다
+        // (HWP5 저장 관례로 함께 켜지는 overlap bit 는 여기서 무시).
+        "0"
+    } else if mp.is_extension && mp.ext_flags & 0x04 == 0 {
+        // LAST_PAGE — 겹치게 하기
+        "1"
     } else if mp.overlap {
         "1"
     } else {
