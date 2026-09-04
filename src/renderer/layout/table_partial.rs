@@ -929,8 +929,20 @@ impl LayoutEngine {
                                             self.dpi,
                                         );
                                         let content_top = cell_y + pad_top;
+                                        // [겹침] Top 은 **앵커 문단 기준**이어야 한다. 위 #2071
+                                        // 오라클은 그림이 셀의 (사실상) 유일한 내용인 표본에서
+                                        // 측정됐고, 그때는 앵커 문단의 line_seg vertical_pos 가 0
+                                        // 이라 anchor_y == content_top 이라 차이가 없었다. 앞에
+                                        // 내용이 있는 셀에 그대로 적용하면 그림이 셀 맨 위로 올라가
+                                        // 이미 조판된 내용을 덮는다 — 원본이 vertRelTo="PARA" 로
+                                        // 문단 기준을 명시하고, 한컴이 저장한 자체 배치에서도 앵커
+                                        // 문단이 그 아래에 있다(FHIR팀 인력투입산정 9쪽: 앵커
+                                        // vertical_pos=30824HU=335.6px, content_top 대비 그만큼
+                                        // 아래). anchor_y 는 vertical_pos==0 이면 content_top 과
+                                        // 같으므로 #2071 표본의 동작은 그대로 보존된다.
+                                        // Center/Bottom 은 셀 전체 기준이 맞아 건드리지 않는다.
                                         match effective_align {
-                                            VerticalAlign::Top => content_top + v_off,
+                                            VerticalAlign::Top => anchor_y.max(content_top) + v_off,
                                             VerticalAlign::Center => {
                                                 content_top + (inner_height - pic_h + v_off) / 2.0
                                             }

@@ -3077,8 +3077,19 @@ impl LayoutEngine {
                                 let v_off =
                                     hwpunit_to_px(pic.common.vertical_offset as i32, self.dpi);
                                 let content_top = content_cell_y + pad_top;
+                                // [겹침] Top 은 **앵커 문단 기준**이어야 한다 — table_partial.rs
+                                // 와 같은 수정. 위 #2071 오라클은 그림이 셀의 (사실상) 유일한
+                                // 내용인 표본에서 측정됐고 그때는 앵커 line_seg vertical_pos 가 0
+                                // 이라 anchor_y == content_top 이라 차이가 없었다. 앞에 내용이
+                                // 있는 셀에 그대로 적용하면 그림이 셀 맨 위로 올라가 이미 조판된
+                                // 내용을 덮는다(실측: 110215 3차 기본계획 22쪽, 사업수행계획서
+                                // 11쪽 — 쪽이 안 나뉜 통짜 표라 이 파일 경로로 온다).
+                                // anchor_y 는 vertical_pos==0 이면 content_top 과 같으므로
+                                // #2071 표본 동작은 보존된다. displaced_empty_line_para 갈래도
+                                // anchor_y == content_top 이라 무영향.
+                                // Center/Bottom 은 #2071 오라클이 직접 측정한 자리라 안 건드린다.
                                 match effective_valign {
-                                    VerticalAlign::Top => content_top + v_off,
+                                    VerticalAlign::Top => anchor_y.max(content_top) + v_off,
                                     VerticalAlign::Center => {
                                         content_top + (inner_height - pic_h + v_off) / 2.0
                                     }

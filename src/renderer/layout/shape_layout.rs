@@ -12,6 +12,7 @@ use super::text_measurement::{
 };
 use super::utils::{
     drawing_to_line_style, drawing_to_shape_style, extract_shape_transform, find_bin_data,
+    restrict_in_page_top_limit,
 };
 use super::LayoutEngine;
 use super::{CellContext, CellPathEntry};
@@ -819,8 +820,17 @@ impl LayoutEngine {
                 } else {
                     0.0
                 };
-            let body_bottom = col_area.y + col_area.height - total_h;
-            shape_y.min(body_bottom.max(col_area.y))
+            // [Issue #2075 후속] 그림 경로와 같은 헬퍼 — 기준선은 용지 하단이다.
+            shape_y.min(restrict_in_page_top_limit(
+                col_area,
+                body_area,
+                paper_area,
+                total_h,
+                matches!(
+                    common.text_wrap,
+                    crate::model::shape::TextWrap::TopAndBottom
+                ),
+            ))
         } else {
             shape_y
         };

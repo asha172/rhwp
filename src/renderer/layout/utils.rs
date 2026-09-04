@@ -476,6 +476,49 @@ pub(crate) fn layout_rect_to_bbox(rect: &LayoutRect) -> BoundingBox {
     BoundingBox::new(rect.x, rect.y, rect.width, rect.height)
 }
 
+/// restrictInPage(쪽 영역 안으로 제한) 하단 클램프의 상한 y — "개체 상단이 이보다
+/// 아래로 가면 끌어올린다" 의 그 한계값.
+///
+/// [Issue #2032/#2075 후속] 기준선은 단(col) 하단이 아니라 **용지 하단**이다.
+/// 원본 hwpx(사업수행계획서_20210215_v0.5_수정) 가 저장한 아래한글 조판 좌표
+/// (Contents/section0.xml 의 hp:lineseg@vertpos) 실측:
+///   - 79쪽 pic#59: 자연 하단이 본문 하단(785.20pt)을 47.47pt 넘기지만 용지 하단
+///     (841.88pt)보다 9.21pt 위 → 한컴은 제자리에 두고 아래 여백으로 늘어뜨린다
+///     (바로 위 문단과 겹침 0).
+///   - 55쪽 pic#47 / 76쪽 pic#56: 자연 하단이 용지 하단도 넘김 → 다음 쪽 맨 위로 이동
+///     (다음 쪽 첫 줄 vertpos 가 그림 높이와 HWPUNIT 단위까지 일치).
+/// 즉 한컴은 어느 경우에도 이미 조판된 글 위로 개체를 끌어올리지 않는다. 단 하단을
+/// 기준선으로 삼으면 그 차이(아래 여백+꼬리말, 이 문서 56.68pt=75.6px)만큼 개체가
+/// **자기 높이 통째로** 위로 올라가 본문을 덮는다.
+///
+/// 머리말/꼬리말·바탕쪽처럼 col_area 가 본문 단이 아닌 호출 경로는 종전대로 자기 영역
+/// 하단을 기준으로 둔다(머리말 개체가 본문까지 내려오는 새 결함 방지) — 머리말은
+/// col_area.y < body_area.y, 꼬리말은 col_bottom > body_bottom, 바탕쪽은
+/// col_area == paper_area 라 아래 포함관계 판정에서 셋 다 걸러진다.
+///
+/// ★`is_take_place` (textWrap=TOP_AND_BOTTOM, 자리차지) 가 아니면 **종전 기준선(단 하단)을
+/// 유지**한다. 위 실측 근거는 자리차지 개체 3점에서만 얻은 것이고, 그 밖의 부류
+/// (IN_FRONT_OF_TEXT 등)까지 넓혔더니 FHIR팀 인력투입산정 45쪽의 IN_FRONT_OF_TEXT
+/// 사각형(#cedeef, 3686HU)이 자연 위치로 내려가 본문 클립(body_bottom+10, layout.rs:2039)
+/// 밖 44.5px 가 잘렸다 — 근거 없는 확대가 만든 회귀라 부류로 좁혔다.
+pub(crate) fn restrict_in_page_top_limit(
+    col_area: &LayoutRect,
+    body_area: &LayoutRect,
+    paper_area: &LayoutRect,
+    total_height: f64,
+    is_take_place: bool,
+) -> f64 {
+    let col_bottom = col_area.y + col_area.height;
+    let body_bottom = body_area.y + body_area.height;
+    let is_body_column = col_area.y >= body_area.y - 0.5 && col_bottom <= body_bottom + 0.5;
+    let restrict_bottom = if is_take_place && is_body_column {
+        paper_area.y + paper_area.height
+    } else {
+        col_bottom
+    };
+    (restrict_bottom - total_height).max(col_area.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{find_bin_data, picture_display_size_hu};

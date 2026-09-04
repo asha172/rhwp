@@ -11,7 +11,9 @@ use super::super::{
 };
 use super::border_rendering::border_width_to_px;
 use super::text_measurement::{estimate_text_width, resolved_to_text_style};
-use super::utils::{extract_shape_transform, find_bin_data, picture_display_size_hu};
+use super::utils::{
+    extract_shape_transform, find_bin_data, picture_display_size_hu, restrict_in_page_top_limit,
+};
 use super::LayoutEngine;
 use crate::model::bin_data::BinDataContent;
 use crate::model::control::Control;
@@ -442,8 +444,18 @@ impl LayoutEngine {
             && !vpos_accounts_for_height
             && matches!(picture.common.vert_rel_to, VertRelTo::Para)
         {
-            let body_bottom = col_area.y + col_area.height - total_height;
-            base_y.min(body_bottom.max(col_area.y))
+            // [Issue #2032 후속] "쪽 영역" 은 단 하단이 아니라 용지 하단이다 —
+            // 근거는 restrict_in_page_top_limit 주석. 도형 경로와 같은 헬퍼를 쓴다.
+            base_y.min(restrict_in_page_top_limit(
+                col_area,
+                body_area,
+                paper_area,
+                total_height,
+                matches!(
+                    picture.common.text_wrap,
+                    crate::model::shape::TextWrap::TopAndBottom
+                ),
+            ))
         } else {
             base_y
         };
