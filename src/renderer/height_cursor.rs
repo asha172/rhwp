@@ -393,11 +393,20 @@ impl HeightCursor {
             _ => prev_vpos_end,
         };
         // [Task #643] sb_N 사전 차감 대상 (vpos_corrected_end_y 내부에서 차감).
-        let curr_sb = paragraphs
-            .get(item_para)
-            .and_then(|p| styles.para_styles.get(p.para_shape_id as usize))
-            .map(|ps| ps.spacing_before)
-            .unwrap_or(0.0);
+        // ★차감은 vpos_end 가 **현재 문단 자신의 저장 vpos(첫 줄 top, 위 간격 포함)**일 때만 맞다.
+        //   되감김 등으로 prev_vpos_end(직전 문단 바닥+줄간격 = 위 간격이 *시작될* 자리)로 폴백한 경우
+        //   여기서 또 빼면 이중 차감이라 문단이 위 간격만큼 위로 놓이고, 쪽 끝 맞춤이 그만큼 느슨해진다
+        //   (성과요구 p1127: 62680 → 62180, 한글은 62680+500+1200=64380 > 본문 64065 로 넘김).
+        let vpos_end_is_own = matches!(curr_first_vpos, Some(v) if v == vpos_end);
+        let curr_sb = if vpos_end_is_own {
+            paragraphs
+                .get(item_para)
+                .and_then(|p| styles.para_styles.get(p.para_shape_id as usize))
+                .map(|ps| ps.spacing_before)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         // [Task #1027 Stage A] 공유 클램프 함수.
         let allow_large_backward = (self.allow_vpos_rewind && vpos_rewind)
             || (self.allow_start_height_backtrack
@@ -418,6 +427,22 @@ impl HeightCursor {
             allow_large_backward,
             self.dpi,
         );
+        if std::env::var("RHWP_DIAG_VPOS").is_ok() {
+            eprintln!(
+                "DIAG_VPOS pi={} prev_pi={} y_in={:.2} vpos_end={} own_vpos={} prev_vpos_end={} base={} sb_px={:.2} end_y={:.2} applied={} page_path={}",
+                item_para,
+                prev_pi,
+                y_offset,
+                vpos_end,
+                matches!(curr_first_vpos, Some(v) if v == vpos_end),
+                prev_vpos_end,
+                base,
+                curr_sb,
+                end_y,
+                applied,
+                is_page_path,
+            );
+        }
         let prev_line_spacing_px = (seg.line_spacing.max(0) as f64) / 7200.0 * self.dpi;
         let prev_content_bottom_y = y_offset - prev_line_spacing_px;
         let measured_prev_content_bottom_y =

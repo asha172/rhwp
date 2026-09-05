@@ -1147,6 +1147,36 @@ fn push_empty_para_end_mark(
     col_node.children.push(line_node);
 }
 
+/// 쪽/단 첫 항목의 저장 vpos 에서 그 문단의 문단 위 간격(spacing_before)을 뺀 값 — 저장 좌표계의
+/// 본문 상단(vpos 0) 기준점. 렌더러(layout)·페이지네이터(typeset) 공용.
+///
+/// 한글은 쪽 맨 위 문단에도 문단 위 간격을 그대로 둔다(성과요구수준서 218쪽 전수: 쪽 첫 문단
+/// y == 위 간격, y==0 인데 위 간격≠0 인 쪽 0). 첫 문단의 vpos 그대로를 base 로 쓰면
+/// `end_y = anchor + (vpos − base)` 가 뒤 문단 전부를 첫 문단의 위 간격만큼 위로 당겨 쪽마다 간격
+/// 하나가 사라진다(12쪽 p239: 저장 6760 → 렌더 6250, 쪽 끝 여유 1045 → 1521 로 늘어 한글이 13쪽으로
+/// 넘긴 p250 이 12쪽에 남음 — 218쪽 중 18문단이 이 한 기전). 이어지는 조각(line_index > 0)은 위
+/// 간격이 없으니 그대로 두고, HWP3-origin 변환본은 파서가 vpos 에서 spacing_before 를 이미
+/// 분리했으므로(#1116) 종전대로 둔다. 저장 vpos 가 위 간격보다 작은 이상 기록은 0 으로 잘라
+/// 종전 동작(base = vpos)과 같게 한다.
+pub(crate) fn column_top_vpos_base(
+    seg: &crate::model::paragraph::LineSeg,
+    line_index: usize,
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+    skip_spacing_before_prededuct: bool,
+    dpi: f64,
+) -> i32 {
+    if line_index != 0 || skip_spacing_before_prededuct {
+        return seg.vertical_pos;
+    }
+    let sb_hu = styles
+        .para_styles
+        .get(para.para_shape_id as usize)
+        .map(|ps| ((ps.spacing_before * 7200.0 / dpi).round() as i32).max(0))
+        .unwrap_or(0);
+    (seg.vertical_pos - sb_hu).max(0)
+}
+
 /// [Task #1027 Stage A] VPOS_CORR 의 보정 목표 y(end_y) 계산 + 클램프(순수).
 /// 렌더러(layout)와 페이지네이터(typeset)가 동일 측정을 쓰도록 추출한 공용 함수.
 ///
@@ -4387,24 +4417,29 @@ impl LayoutEngine {
 
         // vpos 보정을 위한 페이지 기준 vpos 계산
         // 페이지 첫 항목의 vpos를 기준점으로 삼아 모든 페이지에서 vpos 보정 적용
+        // 기준점은 첫 문단 vpos 에서 그 문단의 위 간격을 뺀 값(column_top_vpos_base 주석 참조).
+        let skip_sb_prededuct = self.use_hwp3_origin_flow_spacing_before.get();
         let vpos_page_base_init: Option<i32> = col_content.items.first().and_then(|item| {
             match item {
-                PageItem::FullParagraph { para_index } => paragraphs
-                    .get(*para_index)
-                    .and_then(|p| p.line_segs.first())
-                    .map(|seg| seg.vertical_pos),
+                PageItem::FullParagraph { para_index } => paragraphs.get(*para_index).and_then(|p| {
+                    p.line_segs.first().map(|seg| {
+                        column_top_vpos_base(seg, 0, p, styles, skip_sb_prededuct, self.dpi)
+                    })
+                }),
                 PageItem::PartialParagraph {
                     para_index,
                     start_line,
                     ..
-                } => paragraphs
-                    .get(*para_index)
-                    .and_then(|p| p.line_segs.get(*start_line))
-                    .map(|seg| seg.vertical_pos),
-                PageItem::Table { para_index, .. } => paragraphs
-                    .get(*para_index)
-                    .and_then(|p| p.line_segs.first())
-                    .map(|seg| seg.vertical_pos),
+                } => paragraphs.get(*para_index).and_then(|p| {
+                    p.line_segs.get(*start_line).map(|seg| {
+                        column_top_vpos_base(seg, *start_line, p, styles, skip_sb_prededuct, self.dpi)
+                    })
+                }),
+                PageItem::Table { para_index, .. } => paragraphs.get(*para_index).and_then(|p| {
+                    p.line_segs.first().map(|seg| {
+                        column_top_vpos_base(seg, 0, p, styles, skip_sb_prededuct, self.dpi)
+                    })
+                }),
                 // PartialTable/Shape: 지연 보정 사용
                 _ => None,
             }

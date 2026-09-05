@@ -552,6 +552,9 @@ struct TypesetState {
     /// [#2243] 저장-앵커 사다리에 저장 lineseg 없는 문단이 끼어 dirty — 이후
     /// 사다리 역스냅(backward)은 fresh 성장분을 뭉갤 수 있어 금지(전방만 허용).
     vpos_ladder_dirty: bool,
+    /// 직전 `vpos_snap_current_height` 가 현 문단 위치를 저장 vpos 로 실제로 옮겼는가(page/lazy 불문).
+    /// 옮겼다면 그 자리는 저장 좌표에서 나온 것이라 누적 드리프트가 없다 — 안전 마진 면제 근거.
+    vpos_last_snap_moved: bool,
     vpos_prev_layout_para: Option<usize>,
     vpos_prev_partial_table: bool,
     /// 컬럼 시작 시점의 current_height (page_path anchor — 렌더러 col_anchor_y 대응).
@@ -926,23 +929,46 @@ fn page_item_para_index(item: &PageItem) -> Option<usize> {
     }
 }
 
-fn page_item_vpos_base(item: &PageItem, paragraphs: &[Paragraph]) -> Option<i32> {
+fn page_item_vpos_base(
+    item: &PageItem,
+    paragraphs: &[Paragraph],
+    styles: &ResolvedStyleSet,
+    skip_spacing_before_prededuct: bool,
+    dpi: f64,
+) -> Option<i32> {
+    // 기준점은 첫 문단 vpos 에서 그 문단의 위 간격을 뺀 값(layout::column_top_vpos_base 주석).
     match item {
         PageItem::PartialParagraph {
             para_index,
             start_line,
             ..
-        } => paragraphs
-            .get(*para_index)
-            .and_then(|para| para.line_segs.get(*start_line))
-            .map(|seg| seg.vertical_pos),
+        } => paragraphs.get(*para_index).and_then(|para| {
+            para.line_segs.get(*start_line).map(|seg| {
+                crate::renderer::layout::column_top_vpos_base(
+                    seg,
+                    *start_line,
+                    para,
+                    styles,
+                    skip_spacing_before_prededuct,
+                    dpi,
+                )
+            })
+        }),
         PageItem::FullParagraph { para_index }
         | PageItem::Table { para_index, .. }
         | PageItem::PartialTable { para_index, .. }
-        | PageItem::Shape { para_index, .. } => paragraphs
-            .get(*para_index)
-            .and_then(|para| para.line_segs.first())
-            .map(|seg| seg.vertical_pos),
+        | PageItem::Shape { para_index, .. } => paragraphs.get(*para_index).and_then(|para| {
+            para.line_segs.first().map(|seg| {
+                crate::renderer::layout::column_top_vpos_base(
+                    seg,
+                    0,
+                    para,
+                    styles,
+                    skip_spacing_before_prededuct,
+                    dpi,
+                )
+            })
+        }),
         PageItem::EndnoteSeparator { .. } => None,
     }
 }
@@ -1869,6 +1895,7 @@ impl TypesetState {
             vpos_lazy_base: None,
             vpos_page_base_stored: false,
             vpos_ladder_dirty: false,
+            vpos_last_snap_moved: false,
             vpos_prev_layout_para: None,
             vpos_prev_partial_table: false,
             vpos_col_anchor: 0.0,
@@ -10914,6 +10941,38 @@ impl TypesetEngine {
     /// 다단/flow-around 는 Stage E.
     ///
     /// HeightCursor 는 `current_height` 상대공간(col_area_y=0)에서 구동한다.
+    /// 새 쪽/단의 첫 항목으로 문단(또는 그 조각)을 놓을 때 쪽 기준점을 세운다 — 렌더러의
+    /// `vpos_page_base_init` 와 같은 규칙(첫 줄의 저장 vpos − 위 간격, 조각은 시작 줄 vpos).
+    /// 분할 루프는 `vpos_snap_current_height` 를 거치지 않으므로 여기서 세워야 typeset 과 렌더러의
+    /// 사다리가 같은 기준점을 쓴다(안 세우면 지연 기준점이 처진 순차 y 에서 역산돼 갈라진다).
+    fn establish_page_base_for_first_item(
+        &self,
+        st: &mut TypesetState,
+        para: &Paragraph,
+        start_line: usize,
+        styles: &ResolvedStyleSet,
+    ) {
+        if !st.current_items.is_empty() || st.col_count != 1 {
+            return;
+        }
+        st.vpos_col_anchor = st.current_height;
+        st.vpos_page_base = para.line_segs.get(start_line).map(|s| {
+            crate::renderer::layout::column_top_vpos_base(
+                s,
+                start_line,
+                para,
+                styles,
+                st.skip_spacing_before_prededuct,
+                self.dpi,
+            )
+        });
+        st.vpos_lazy_base = None;
+        st.vpos_page_base_stored = para.line_segs.get(start_line).is_some_and(|s| {
+            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+        });
+        st.vpos_ladder_dirty = false;
+    }
+
     fn vpos_snap_current_height(
         &self,
         st: &mut TypesetState,
@@ -10921,6 +10980,7 @@ impl TypesetEngine {
         paragraphs: &[Paragraph],
         styles: &ResolvedStyleSet,
     ) {
+        st.vpos_last_snap_moved = false;
         if st.col_count != 1 {
             return; // 다단은 Stage E
         }
@@ -10928,10 +10988,19 @@ impl TypesetEngine {
         // items.first() 의 vpos 를 page_base 로, 현 current_height 를 anchor 로 둔다.
         if st.current_items.is_empty() {
             st.vpos_col_anchor = st.current_height;
-            st.vpos_page_base = paragraphs
-                .get(para_idx)
-                .and_then(|p| p.line_segs.first())
-                .map(|s| s.vertical_pos);
+            // 기준점은 첫 문단 vpos 에서 그 문단의 위 간격을 뺀 값(layout::column_top_vpos_base 주석).
+            st.vpos_page_base = paragraphs.get(para_idx).and_then(|p| {
+                p.line_segs.first().map(|s| {
+                    crate::renderer::layout::column_top_vpos_base(
+                        s,
+                        0,
+                        p,
+                        styles,
+                        st.skip_spacing_before_prededuct,
+                        self.dpi,
+                    )
+                })
+            });
             st.vpos_lazy_base = None;
             // [#2243] 저장 여부 태깅 — dirty 역스냅 금지 판단용.
             st.vpos_page_base_stored = paragraphs
@@ -10980,6 +11049,7 @@ impl TypesetEngine {
         }
         // lazy_base 는 지연 산출 시 갱신될 수 있으므로 회수.
         st.vpos_lazy_base = hc.vpos_lazy_base;
+        st.vpos_last_snap_moved = (y - st.current_height).abs() > 0.01;
         st.current_height = y;
     }
 
@@ -11343,6 +11413,10 @@ impl TypesetEngine {
         let trailing_ls = line_spacings.last().copied().unwrap_or(0.0);
         let height_for_fit = {
             let metric = (total_height - trailing_ls).max(0.0);
+            // ★저장 span(첫 줄 top → 마지막 줄 bottom)에는 위 간격이 없다. 맞춤 판정의 기준
+            //   current_height 는 위 간격 *이전* 위치(사다리가 sb 를 사전 차감)이므로, 상한도 sb 를
+            //   더해야 metric(총높이−꼬리 줄간격)과 같은 좌표계가 된다. 빠지면 1~2줄 문단이 쪽 끝에서
+            //   위 간격만큼 느슨하게 들어간다(성과요구 p1127·p1816: 한글은 넘김, rhwp 는 유지).
             let vpos_metric = if para.controls.is_empty() {
                 para.line_segs
                     .first()
@@ -11357,7 +11431,7 @@ impl TypesetEngine {
                             .vertical_pos
                             .saturating_add(last.line_height)
                             .saturating_sub(first.vertical_pos);
-                        (span > 0).then_some(hwpunit_to_px(span, self.dpi))
+                        (span > 0).then_some(hwpunit_to_px(span, self.dpi) + spacing_before)
                     })
             } else {
                 None
@@ -11426,12 +11500,18 @@ impl TypesetEngine {
             0.0
         } else if prev_is_partial_table {
             0.0
-        } else if st.vpos_page_base_stored && st.vpos_page_base.is_some() {
+        } else if (st.vpos_page_base_stored && st.vpos_page_base.is_some())
+            || st.vpos_last_snap_moved
+        {
             // [#2243] 현재 위치가 **저장** lineseg page-path 앵커로 스냅된 상태면
             // 누적 drift 가 정의상 없으므로 safety 마진을 면제한다 (#361 의
             // PartialTable 정밀 누적 면제와 동일 근거). 156631374: stored 정위치
             // 881.3 + fit 49.6 = 930.9 ≤ 933.6 인데 마진 4px 가 razor 를 기각해
             // 1쪽 문서가 2쪽으로 밀리던 회귀.
+            // ★lazy 경로 스냅도 같다(2026-09-05): 직전 스냅이 현 문단 위치를 저장 vpos 로 옮겼으면
+            //   그 자리는 저장 좌표에서 나온 것이다. 2022년 국립국어원 p39: 파일은 3쪽 바닥에 35HU 차로
+            //   들어가고 rhwp 산식(878.16+53.33=931.49 ≤ 933.55)도 2px 여유인데 마진 4px 가 기각해
+            //   35쪽 문서가 36쪽으로 밀렸다 — hff 가 위 간격을 포함하게 된 뒤(F1b R2) 드러난 과보수.
             0.0
         } else {
             layout_drift_safety_px
@@ -11640,7 +11720,15 @@ impl TypesetEngine {
         let current_page_vpos_base = st.vpos_page_base.or_else(|| {
             st.current_items
                 .first()
-                .and_then(|item| page_item_vpos_base(item, paragraphs))
+                .and_then(|item| {
+                    page_item_vpos_base(
+                        item,
+                        paragraphs,
+                        styles,
+                        st.skip_spacing_before_prededuct,
+                        self.dpi,
+                    )
+                })
         });
         let saved_single_line_bottom_fits = forced_page_break_line.is_none()
             && st.col_count == 1
@@ -11694,6 +11782,23 @@ impl TypesetEngine {
                     )
                 });
 
+        if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
+            eprintln!(
+                "DIAG_PARAFIT pi={} ch={:.2} hff={:.2} total={:.2} avail={:.2} fits={} saved_single={} saved_list={} forced_break={:?} lines={} sb={:.2} items={}",
+                para_idx,
+                st.current_height,
+                fmt.height_for_fit,
+                fmt.total_height,
+                available,
+                st.current_height + fmt.height_for_fit <= available,
+                saved_single_line_bottom_fits,
+                saved_list_tail_body_vpos_fits,
+                forced_page_break_line,
+                fmt.line_heights.len(),
+                fmt.spacing_before,
+                st.current_items.len(),
+            );
+        }
         if forced_page_break_line.is_none()
             && (st.current_height + fmt.height_for_fit <= available
                 || saved_single_line_bottom_fits
@@ -11710,6 +11815,12 @@ impl TypesetEngine {
             // typeset 누적 시 trailing_ls 인플레이션이 단을 조기 종료시킴.
             let advance = fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow);
             st.current_height += advance;
+            if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
+                eprintln!(
+                    "DIAG_PARAFIT_PLACE pi={} advance={:.2} ch_after={:.2} total={:.2} hff={:.2}",
+                    para_idx, advance, st.current_height, fmt.total_height, fmt.height_for_fit
+                );
+            }
             st.flow_underrun += (fmt.total_height - advance).max(0.0);
             if let Some(v) = body_bottom_vpos {
                 st.prev_body_bottom_vpos = Some(v);
@@ -11869,6 +11980,12 @@ impl TypesetEngine {
             // typeset 누적 시 trailing_ls 인플레이션이 단을 조기 종료시킴.
             let advance = fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow);
             st.current_height += advance;
+            if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
+                eprintln!(
+                    "DIAG_PARAFIT_PLACE pi={} advance={:.2} ch_after={:.2} total={:.2} hff={:.2}",
+                    para_idx, advance, st.current_height, fmt.total_height, fmt.height_for_fit
+                );
+            }
             st.flow_underrun += (fmt.total_height - advance).max(0.0);
             if let Some(v) = body_bottom_vpos {
                 st.prev_body_bottom_vpos = Some(v);
@@ -12120,10 +12237,21 @@ impl TypesetEngine {
                     st.advance_column_or_new_page();
                     continue;
                 }
+                // ※온전한 문단에는 기준점을 세우지 않는다(R3′ 시도 철회, 2026-09-05): 렌더러와 같은
+                //   규칙이지만 실문서 HL7 FHIR PHR.hwpx 에서 p103~105 가 파일과 반대로 다음 쪽으로 밀렸고
+                //   (어긋 +3), 저장 vpos 가 불성실한 합성 문서(set5_d1)의 본문 밖 글자 소실이 +1391px 로
+                //   커졌다. 지연 기준점 경로와의 상호작용이 규명되기 전까지 이어지는 조각에만 적용한다.
                 st.current_items.push(PageItem::FullParagraph {
                     para_index: para_idx,
                 });
             } else {
+                // ★이어지는 조각이 새 쪽의 첫 항목이면 렌더러(vpos_page_base_init)와 같은 규칙으로
+                //   쪽 기준점을 세운다. 안 세우면 다음 문단이 지연(lazy) 기준점을 처진 순차 y 에서
+                //   역산해 쪽 전체가 위 간격만큼 위로 계산되고(성과요구 148쪽: base 500, 렌더러는 0),
+                //   typeset 만 "들어간다"고 본 줄이 렌더에서 본문 밖에 찍힌다(p2528 3줄째 64544 > 64065).
+                //   (온전한 문단에도 같은 갈림이 있으나 — set5_d1 2쪽: typeset 지연 기준점 59917 vs
+                //   렌더러 40466 — 그쪽까지 세우면 실문서 HL7 이 악화돼 이어지는 조각에만 적용한다. 위 참조.)
+                self.establish_page_base_for_first_item(st, para, cursor_line, styles);
                 st.current_items.push(PageItem::PartialParagraph {
                     para_index: para_idx,
                     start_line: cursor_line,
@@ -15398,6 +15526,24 @@ impl TypesetEngine {
             && !table.common.treat_as_char
             && declared_object_total > host_spacing_total
             && st.current_height + declared_object_total <= available;
+        if std::env::var("RHWP_DIAG_TABLEFIT").is_ok() {
+            eprintln!(
+                "DIAG_TABLEFIT pi={} ch={:.1} avail={:.1} table_total={:.1} declared={:.1} host_sp={:.1} pb={:?} tac={} tb_float={} whole_fits={} overlay_fits={} single_row_adv={:?} items={}",
+                para_idx,
+                st.current_height,
+                available,
+                table_total,
+                declared_object_total,
+                host_spacing_total,
+                table.page_break,
+                table.common.treat_as_char,
+                is_para_topbottom_float(&table.common),
+                declared_table_whole_fits,
+                fits_after_overlay_shapes,
+                single_row_object_height_advance,
+                st.current_items.len(),
+            );
+        }
         if st.current_height + table_total <= available
             || fits_after_overlay_shapes
             || single_row_object_height_advance.is_some()
@@ -15621,6 +15767,18 @@ impl TypesetEngine {
         };
         let remaining_on_page =
             (table_available - st.current_height - first_frag_overhead).max(0.0);
+        if std::env::var("RHWP_DIAG_TABLEFIT").is_ok() {
+            eprintln!(
+                "DIAG_TABLEFIT_SPLIT pi={} table_avail={:.1} ch={:.1} overhead={:.1} remaining={:.1} rows={} row_heights={:?}",
+                para_idx,
+                table_available,
+                st.current_height,
+                first_frag_overhead,
+                remaining_on_page,
+                row_count,
+                mt.row_heights.iter().map(|h| (h * 10.0).round() / 10.0).collect::<Vec<_>>(),
+            );
+        }
         let (first_block_start, first_block_end, first_block_h) = if row_count > 0 {
             mt.row_block_for(0)
         } else {
