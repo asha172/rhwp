@@ -776,6 +776,8 @@ fn parse_paragraph(
             .all(|s| s.line_height == 0 && s.text_height == 0)
     {
         para.line_segs.clear();
+        // 로딩 뒤 vpos 보정이 "구멍(배열 부재)"과 가르도록 표식만 남긴다(document_core reflow_zero_height_paragraphs).
+        para.line_segs_zeroed = true;
     }
 
     // [Task #1058 후속] HWPX `<hp:p id>` → HWP PARA_HEADER instance_id 매핑.

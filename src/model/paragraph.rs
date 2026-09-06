@@ -26,6 +26,11 @@ pub struct Paragraph {
     pub char_shapes: Vec<CharShapeRef>,
     /// 줄 레이아웃 정보
     pub line_segs: Vec<LineSeg>,
+    /// [2026-09-06] 파서가 **전부 0 높이인 저장 linesegarray**(생성기·옛 판 변환본의 자리표시자, #2070)를
+    /// 빈 `line_segs` 로 정규화했다는 표식. 로딩 뒤 vpos 보정에서 "linesegarray 가 아예 없는 문단(한글이 아직
+    /// 조판하지 않은 구멍)"과 가르는 데만 쓴다 — 앞쪽은 나머지 문단의 저장 vpos 를 믿을 수 없다는 신호다.
+    /// 직렬화·라운드트립에는 관여하지 않는다.
+    pub line_segs_zeroed: bool,
     /// 영역 태그 정보
     pub range_tags: Vec<RangeTag>,
     /// 필드 텍스트 범위 (0x03~0x04 사이 텍스트 인덱스 + 컨트롤 인덱스)
@@ -903,6 +908,7 @@ impl Paragraph {
             char_offsets: new_char_offsets,
             char_shapes: new_char_shapes,
             line_segs: new_line_segs,
+            line_segs_zeroed: false,
             range_tags: new_range_tags,
             field_ranges: Vec::new(), // controls가 이동하지 않으므로 새 문단에는 필드 없음
             orphan_field_ends: Vec::new(),

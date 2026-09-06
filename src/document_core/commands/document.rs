@@ -301,6 +301,8 @@ impl DocumentCore {
                 .unwrap_or(layout.body_area.width);
 
             let mut body_line_seg_changed = false;
+            // 저장 사다리 불신 신호(미계산 줄 합성 · TAC host 줄 높이 보정) — 구역 재계산으로 보낸다.
+            let mut ladder_untrusted = false;
             // [Issue #1920] vpos 재계산(아래) 시 저장 vpos 의 새 쪽 시작 신호를 보존하기
             // 위해, 이번 패스에서 LINE_SEG 가 합성(reflow)된 문단 — 저장 vpos 신뢰 불가 —
             // 을 기록한다.
@@ -314,12 +316,19 @@ impl DocumentCore {
                 // 밀도 핀 -5쪽(302 vs 307, #2070v2)만 남기는 잉여 축으로 판정.
                 // 본문 NO_LS 텍스트 문단의 실폭 래핑은 composer recompose 가 담당한다.
                 if Self::needs_line_seg_reflow(para, include_empty) {
+                    // 구멍(linesegarray 부재 — 한글이 아직 조판하지 않은 문단)과 미계산 줄(줄 1개·높이 0, 또는 파서가
+                    // 빈 배열로 정규화한 전부-0 배열 `line_segs_zeroed` — 생성기·옛 판 변환본의 자리표시자)을 가른다. 뒤쪽이 하나라도 있으면 나머지 문단의 저장
+                    // vpos 도 믿지 않고 구역을 재계산한다(아래 dispatch).
+                    let is_hole = para.line_segs.is_empty() && !para.line_segs_zeroed;
                     let para_style = styles.para_styles.get(para.para_shape_id as usize);
                     let margin_left = para_style.map(|s| s.margin_left).unwrap_or(0.0);
                     let margin_right = para_style.map(|s| s.margin_right).unwrap_or(0.0);
                     let available_width = (col_width - margin_left - margin_right).max(1.0);
                     reflow_line_segs(para, available_width, styles, dpi);
                     body_line_seg_changed = true;
+                    if !is_hole {
+                        ladder_untrusted = true;
+                    }
                     reflowed_paras.insert(pi);
                 }
 
@@ -364,6 +373,7 @@ impl DocumentCore {
                                 if seg.line_height < max_tac_h {
                                     seg.line_height = max_tac_h;
                                     body_line_seg_changed = true;
+                                    ladder_untrusted = true;
                                 }
                             }
                         }
@@ -445,120 +455,81 @@ impl DocumentCore {
                 }
             }
 
-            // HWPX: LINE_SEG를 실제로 합성/보정한 경우에만 문단 간 vpos를 재계산한다.
+            // HWPX: LINE_SEG 를 합성(reflow)한 문단이 있으면 **그 문단들의 vpos 만 채운다** — "구멍 메우기".
             //
-            // 명시적인 lineSegArray가 이미 계산 완료 상태인 문서는 source의 vertpos를 보존해야 한다.
-            // 비-TAC TopAndBottom 표/그림이 있다는 이유만으로 section vpos를 다시 계산하면, 한컴이
-            // 저장한 HWPX의 vertpos까지 덮어써 page sequence가 어긋난다 (#949 Stage 32).
-            if body_line_seg_changed {
-                let mut running_vpos: i32 = 0;
-                // [Issue #1920] 직전까지 본 "원본(비합성) lineseg 보유 문단"의 마지막 저장
-                // vpos. 결재문서류 생성기는 새 쪽 시작 문단(발신명의 틀 host)에 vpos=0 을
-                // 저장하는데, 이 재계산이 연속 좌표로 덮어쓰면 typeset 의 vpos-reset 쪽나눔
-                // (#321, paragraph_saved_vpos_reset_starts_new_page_after)이 무력화되어
-                // 한글이 다음 쪽에 두는 틀이 이전 쪽에 흡수된다(36417450 pi8, 1쪽 vs 2쪽).
-                // 원본 first vpos=0 + 직전 저장 vpos>5000(동일 임계) + 쪽 하단 고정 틀
-                // (vert=쪽·valign=Bottom, 발신명의 서명란·직인 틀) host 문단에서만
-                // running_vpos 를 0 으로 되돌려 리셋 신호를 재계산 좌표계에 보존한다.
-                // 틀 host 한정인 이유: 일반 문단의 mid-doc vpos=0 은 생성기 노이즈일 수
-                // 있어(task1749 pi2/47) 전면 보존 시 무관 문서의 배치가 흔들린다.
-                // wrap 은 불문 — 자리차지(발신명의)와 글뒤로(직인 도장, 36408321 pi12)
-                // 모두 같은 새 쪽 시그니처다.
-                let mut prev_stored_last_vpos: i32 = 0;
-                // [#2279 성분②] 원본(비합성) 문단의 저장 (first vpos, last end)
-                // 스냅샷 — TopAndBottom 개체 host 의 저장 관례(개체-선행 vs
-                // lh-포함)를 lead = host_first − prev_last_end 로 판별하기 위한
-                // 사전 수집 (재구성 루프가 vpos 를 덮어쓰기 전).
-                let orig_span: Vec<Option<(i32, i32)>> = section
-                    .paragraphs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        if reflowed_paras.contains(&i) {
-                            return None;
-                        }
-                        let first = p.line_segs.first()?;
-                        let last = p.line_segs.last()?;
-                        let synthetic = |s: &crate::model::paragraph::LineSeg| {
-                            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
-                                != 0
-                        };
-                        if synthetic(first) || synthetic(last) {
-                            return None;
-                        }
-                        Some((
-                            first.vertical_pos,
-                            last.vertical_pos + last.line_height + last.line_spacing,
-                        ))
-                    })
-                    .collect();
+            // [2026-09-06 사업수행계획서 hwpx 80→82 / PHR 25→26] 종전에는 합성 문단이 하나라도 있으면
+            // (`body_line_seg_changed`) 구역 전체 문단의 저장 vpos 를 누적 재계산으로 덮어썼다. 그 재계산은
+            // rhwp 의 줄 쌓기 규칙이라 한컴이 저장한 사다리와 어긋나고(줄이 겹쳐 저장된 첫 문단 0..2524 를
+            // 3376 으로 늘려 1000HU 손실 → 이후 전 문단 13.3px 앞당김 → 저장 vpos=0 인 새 쪽 첫 문단
+            // '4. 사업범위'가 앞 쪽 끝에 들어감), 쪽-상대 리셋(새 쪽 첫 문단 vpos=0/sb)을 누적 좌표로 덮어
+            // typeset 의 vpos-reset 쪽나눔 증거(#321/#1921)를 지웠다. 그 뒤의 #1920·#2158·#2279 규칙은 지워진
+            // 증거를 특수 조건으로 되살리는 보상이었다(각 규칙의 실측 근거는 git 이력의 종전 블록 주석에 있다).
+            //
+            // 한글 2022 가 저장한 hwpx 는 (실측 19건) 원본 문단의 저장 first 가 직전 저장 끝 + 위 간격(연속)이거나
+            // 쪽 상단 리셋이며 음수 소간격 0건이다. linesegarray 가 빠진 문단은 한글이 아직 조판하지 않은
+            // 문단이고(사업수행 5/1066, PHR 86/383, 산자부 58/249; 생성계 문서는 수백), 빠진 문단 *뒤* 문단의
+            // 저장 vpos 는 여전히 한글의 배치 결과다(사업수행 [339] 끝 67234 → 빠진 3문단 → [343] 9100 = 새 쪽).
+            // 그래서 HWP5 경로와 똑같이 **저장 vpos 는 그대로 두고, 합성 문단만 직전 문단 끝 + 위 간격에 이어
+            // 붙인다.** 합성 문단이 쪽을 넘치면 typeset 이 높이로 쪽을 가르고, 다음 원본 문단의 저장 리셋이
+            // 다시 기준을 잡는다 — HWP5 경로가 이미 그렇게 동작한다(분만 341쪽 정합). 전 문단이 합성인 생성계
+            // 문서에서는 종전 재계산과 같은 누적 쌓기가 된다. 임계값 없음.
+            // 단, 미계산 줄(줄 1개·높이 0)이 저장돼 있거나 TAC host 줄 높이를 보정한 문서는 생성기·옛 판
+            // 변환본이라 나머지 저장 vpos 도 못 믿는다 → 종전 재계산(`recompute_section_vpos_after_reflow`)로
+            // 보낸다(issue2019 부동 폼 74312: 저장값 신뢰 시 27쪽, 재계산 19쪽, 한글 18). 한글 2022 저장
+            // hwpx 19건은 미계산 줄 0건이라 이 분기를 타지 않는다.
+            if std::env::var("RHWP_DIAG_REFLOW").is_ok() {
+                eprintln!(
+                    "DIAG_REFLOW paras={} reflowed={} untrusted={} changed={} zeroed={}",
+                    section.paragraphs.len(),
+                    reflowed_paras.len(),
+                    ladder_untrusted,
+                    body_line_seg_changed,
+                    section
+                        .paragraphs
+                        .iter()
+                        .filter(|p| p.line_segs_zeroed)
+                        .count(),
+                );
+            }
+            if ladder_untrusted {
+                Self::recompute_section_vpos_after_reflow(section, &reflowed_paras, styles);
+            } else if body_line_seg_changed {
+                // 직전 문단의 끝(HU). 원본이면 **마지막 저장 줄**의 vpos+lh+ls(typeset 의 prev_vpos_end 와 같은
+                // 관례 — 쪽을 걸친 문단은 꼬리 줄이 새 쪽 좌표라 그 좌표계를 잇는다), 합성이면 채운 끝.
+                let mut prev_end: Option<i32> = None;
                 for (pi, para) in section.paragraphs.iter_mut().enumerate() {
-                    let was_reflowed = reflowed_paras.contains(&pi);
-                    let hosts_bottom_fixed_frame = para.controls.iter().any(|c| {
-                        matches!(c, Control::Table(t)
-                        if !t.common.treat_as_char
-                            && matches!(
-                                t.common.vert_rel_to,
-                                crate::model::shape::VertRelTo::Page
-                            )
-                            && matches!(
-                                t.common.vert_align,
-                                crate::model::shape::VertAlign::Bottom
-                            ))
-                    });
-                    if !was_reflowed
-                        && hosts_bottom_fixed_frame
-                        && prev_stored_last_vpos > 5000
-                        && para.line_segs.first().map(|s| s.vertical_pos) == Some(0)
-                    {
-                        running_vpos = 0;
-                    } else if let (false, Some(first)) =
-                        (was_reflowed, para.line_segs.first().map(|s| s.vertical_pos))
-                    {
-                        // [#2158] #1920 예외의 일반화: 원본(비합성) lineseg 문단의 저장
-                        // first vpos 가 직전 저장 vpos(한 쪽 분량 초과, #1921 near-top
-                        // 임계 60000HU 동일) 대비 쪽 상단 좌표(<5000HU)로 급감하면
-                        // 쪽-상대 리셋(쪽나눔 인코딩)으로 보고 재계산 좌표계에 보존한다.
-                        // 미보존 시 typeset 의 vpos-reset 쪽나눔(#321/#1921)이 무력화되어
-                        // HWPX 로딩만 쪽이 당겨진다 (hwp3-sample16-hwpx pi88: 저장 568이
-                        // 208008 로 변조 → 3쪽부터 전면 당김, 63쪽 vs 한글 64쪽).
-                        // first==0 은 제외 — mid-doc vpos=0 은 생성기 노이즈일 수 있어
-                        // (task1749 pi2/27/47 실측, 흔들면 HWP 참조 컷 회귀) 쪽 하단
-                        // 고정 틀 host 한정의 기존 #1920 규칙에만 맡긴다. 정당한 텍스트
-                        // 쪽나눔 리셋은 sb 를 반영한 양수 쪽 상단 좌표(sample16
-                        // pi88=568)로 저장된다. 소폭 감소·중간 좌표 리셋도 보존하지
-                        // 않는다.
-                        if prev_stored_last_vpos > 60000
-                            && first > 0
-                            && first < 5000
-                            && first < prev_stored_last_vpos
-                        {
-                            running_vpos = first;
+                    if !reflowed_paras.contains(&pi) {
+                        if let Some(last) = para.line_segs.last() {
+                            prev_end = Some(
+                                last.vertical_pos
+                                    .saturating_add(last.line_height)
+                                    .saturating_add(last.line_spacing),
+                            );
                         }
+                        continue;
                     }
-                    let original_last_vpos = if was_reflowed {
-                        None
-                    } else {
-                        para.line_segs.last().map(|s| s.vertical_pos)
-                    };
-                    // 문단의 첫 LINE_SEG vpos를 running_vpos로 갱신
-                    if let Some(first_seg) = para.line_segs.first_mut() {
-                        first_seg.vertical_pos = running_vpos;
-                    }
-                    // 문단 내 LINE_SEG vpos 재계산 (문단 내 누적)
-                    // TAC 표가 lh에 포함된 경우: 다음 줄 vpos = th + ls (HWP 동작)
-                    let mut inner_vpos = running_vpos;
+                    // 합성 문단: 직전 끝 + 위 간격(HU)부터 줄을 쌓는다(저장 관례 first = 직전 끝 + 위 간격,
+                    // 사업수행 [60]→[61] +500·[64]→[65] +200 실측). 구역 첫 문단이면 0.
+                    let sb_hu = styles
+                        .para_styles
+                        .get(para.para_shape_id as usize)
+                        .map(|ps| crate::renderer::px_to_hwpunit(ps.spacing_before, dpi))
+                        .unwrap_or(0);
+                    let start = prev_end.map(|e| e.saturating_add(sb_hu)).unwrap_or(0);
+                    let mut inner_vpos = start;
                     for seg in para.line_segs.iter_mut() {
                         seg.vertical_pos = inner_vpos;
+                        // TAC 표가 lh에 포함된 경우: 다음 줄 vpos = th + ls (HWP 동작)
                         let advance = if seg.line_height > seg.text_height && seg.text_height > 0 {
-                            // lh가 th보다 큼 = TAC 컨트롤 높이 포함 → th 기준 누적
                             seg.text_height + seg.line_spacing
                         } else {
                             seg.line_height + seg.line_spacing
                         };
-                        inner_vpos = inner_vpos + advance;
+                        inner_vpos = inner_vpos.saturating_add(advance);
                     }
-                    // 비-TAC TopAndBottom Picture/Table: 개체 높이를 vpos에 반영
+                    // 합성 문단이 비-TAC TopAndBottom 개체(그림·표)를 품으면 개체 높이가 줄 합에 없을 수 있다 —
+                    // 종전 max 모델(초과분만 가산)을 유지한다. 원본 문단은 저장 사다리가 개체를 이미 담고 있어
+                    // 손대지 않는다.
                     for ctrl in para.controls.iter() {
                         let (obj_height, obj_v_offset, obj_margin_top, obj_margin_bottom) =
                             match ctrl {
@@ -602,45 +573,213 @@ impl DocumentCore {
                             .iter()
                             .map(|s| s.line_height + s.line_spacing)
                             .sum();
-                        // [#2279 성분②] 한글 저장 관례는 두 가지가 혼재한다
-                        // (같은 문서 안에서도, 36372309 실측):
-                        //   (a) 개체-선행: host_first = prev_end + obj_total,
-                        //       host 줄박스는 개체 **아래** 별도 (결재 코호트:
-                        //       host_v 17640 = 표+om, gap 1920 = lh+ls)
-                        //   (b) lh-포함: host lh 가 개체를 포함 (TAC/#2243 앵커)
-                        // 종전 max 모델(초과분만 가산)은 (a)의 host 줄박스를
-                        // 흡수해 사다리를 -lh-ls 압축, 후속 vpos-snap 이 그만큼
-                        // 과소 좌표로 고착됐다(footer 오차 성분②). 판별은
-                        // lead = 저장 host_first − 직전 원본 문단의 저장 last_end:
-                        // lead ≈ obj_total → (a) → obj_total 별도 가산 / 그 외
-                        // (판별 불가·합성 이웃 포함) → 종전 max 모델(보수).
-                        let lead = if !was_reflowed {
-                            let host_first = orig_span.get(pi).copied().flatten().map(|s| s.0);
-                            let prev_end = if pi == 0 {
-                                Some(0)
-                            } else {
-                                orig_span.get(pi - 1).copied().flatten().map(|s| s.1)
-                            };
-                            match (host_first, prev_end) {
-                                (Some(h), Some(p)) => Some(h - p),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let object_precedes_host_line =
-                            lead.is_some_and(|l| (l - obj_total).abs() <= 60);
-                        if object_precedes_host_line {
-                            inner_vpos += obj_total;
-                        } else if obj_total > seg_lh_total {
-                            inner_vpos += obj_total - seg_lh_total;
+                        if obj_total > seg_lh_total {
+                            inner_vpos = inner_vpos.saturating_add(obj_total - seg_lh_total);
                         }
                     }
-                    running_vpos = inner_vpos;
-                    if let Some(v) = original_last_vpos {
-                        prev_stored_last_vpos = v;
-                    }
+                    prev_end = Some(inner_vpos);
                 }
+            }
+        }
+    }
+
+    /// 구역 전체 문단의 vpos 를 누적 재계산한다 — **저장 사다리를 믿을 수 없는 문서** 전용.
+    ///
+    /// 미계산 줄(줄 1개·높이 0)을 저장한 문단이 있거나 글자취급 표 host 줄이 표 높이를 담지 않은
+    /// 문서는 생성기·옛 판 변환본이라 나머지 문단의 저장 vpos 도 배치 결과가 아니다(실측:
+    /// `samples/hwpx/issue2019_floating_form_74312.hwpx` appVersion 9.1.0.2172, 미계산 줄 102/397 —
+    /// 저장값을 믿으면 27쪽, 재계산이면 19쪽(한글 18)). 한글 2022 저장 hwpx 19건은 미계산 줄 0건.
+    /// 아래 규칙(#1920·#2158·#2279)은 이 재계산이 지운 쪽-리셋 증거를 되살리는 보상으로, 이 경로에서만 필요하다.
+    fn recompute_section_vpos_after_reflow(
+        section: &mut crate::model::document::Section,
+        reflowed_paras: &std::collections::HashSet<usize>,
+        styles: &ResolvedStyleSet,
+    ) {
+        use crate::model::control::Control;
+        let mut running_vpos: i32 = 0;
+        // [Issue #1920] 직전까지 본 "원본(비합성) lineseg 보유 문단"의 마지막 저장
+        // vpos. 결재문서류 생성기는 새 쪽 시작 문단(발신명의 틀 host)에 vpos=0 을
+        // 저장하는데, 이 재계산이 연속 좌표로 덮어쓰면 typeset 의 vpos-reset 쪽나눔
+        // (#321, paragraph_saved_vpos_reset_starts_new_page_after)이 무력화되어
+        // 한글이 다음 쪽에 두는 틀이 이전 쪽에 흡수된다(36417450 pi8, 1쪽 vs 2쪽).
+        // 원본 first vpos=0 + 직전 저장 vpos>5000(동일 임계) + 쪽 하단 고정 틀
+        // (vert=쪽·valign=Bottom, 발신명의 서명란·직인 틀) host 문단에서만
+        // running_vpos 를 0 으로 되돌려 리셋 신호를 재계산 좌표계에 보존한다.
+        // 틀 host 한정인 이유: 일반 문단의 mid-doc vpos=0 은 생성기 노이즈일 수
+        // 있어(task1749 pi2/47) 전면 보존 시 무관 문서의 배치가 흔들린다.
+        // wrap 은 불문 — 자리차지(발신명의)와 글뒤로(직인 도장, 36408321 pi12)
+        // 모두 같은 새 쪽 시그니처다.
+        let mut prev_stored_last_vpos: i32 = 0;
+        // [#2279 성분②] 원본(비합성) 문단의 저장 (first vpos, last end)
+        // 스냅샷 — TopAndBottom 개체 host 의 저장 관례(개체-선행 vs
+        // lh-포함)를 lead = host_first − prev_last_end 로 판별하기 위한
+        // 사전 수집 (재구성 루프가 vpos 를 덮어쓰기 전).
+        let orig_span: Vec<Option<(i32, i32)>> = section
+            .paragraphs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if reflowed_paras.contains(&i) {
+                    return None;
+                }
+                let first = p.line_segs.first()?;
+                let last = p.line_segs.last()?;
+                let synthetic = |s: &crate::model::paragraph::LineSeg| {
+                    s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                };
+                if synthetic(first) || synthetic(last) {
+                    return None;
+                }
+                Some((
+                    first.vertical_pos,
+                    last.vertical_pos + last.line_height + last.line_spacing,
+                ))
+            })
+            .collect();
+        for (pi, para) in section.paragraphs.iter_mut().enumerate() {
+            let was_reflowed = reflowed_paras.contains(&pi);
+            let hosts_bottom_fixed_frame = para.controls.iter().any(|c| {
+                matches!(c, Control::Table(t)
+                if !t.common.treat_as_char
+                    && matches!(
+                        t.common.vert_rel_to,
+                        crate::model::shape::VertRelTo::Page
+                    )
+                    && matches!(
+                        t.common.vert_align,
+                        crate::model::shape::VertAlign::Bottom
+                    ))
+            });
+            if !was_reflowed
+                && hosts_bottom_fixed_frame
+                && prev_stored_last_vpos > 5000
+                && para.line_segs.first().map(|s| s.vertical_pos) == Some(0)
+            {
+                running_vpos = 0;
+            } else if let (false, Some(first)) =
+                (was_reflowed, para.line_segs.first().map(|s| s.vertical_pos))
+            {
+                // [#2158] #1920 예외의 일반화: 원본(비합성) lineseg 문단의 저장
+                // first vpos 가 직전 저장 vpos(한 쪽 분량 초과, #1921 near-top
+                // 임계 60000HU 동일) 대비 쪽 상단 좌표(<5000HU)로 급감하면
+                // 쪽-상대 리셋(쪽나눔 인코딩)으로 보고 재계산 좌표계에 보존한다.
+                // 미보존 시 typeset 의 vpos-reset 쪽나눔(#321/#1921)이 무력화되어
+                // HWPX 로딩만 쪽이 당겨진다 (hwp3-sample16-hwpx pi88: 저장 568이
+                // 208008 로 변조 → 3쪽부터 전면 당김, 63쪽 vs 한글 64쪽).
+                // first==0 은 제외 — mid-doc vpos=0 은 생성기 노이즈일 수 있어
+                // (task1749 pi2/27/47 실측, 흔들면 HWP 참조 컷 회귀) 쪽 하단
+                // 고정 틀 host 한정의 기존 #1920 규칙에만 맡긴다. 정당한 텍스트
+                // 쪽나눔 리셋은 sb 를 반영한 양수 쪽 상단 좌표(sample16
+                // pi88=568)로 저장된다. 소폭 감소·중간 좌표 리셋도 보존하지
+                // 않는다.
+                if prev_stored_last_vpos > 60000
+                    && first > 0
+                    && first < 5000
+                    && first < prev_stored_last_vpos
+                {
+                    running_vpos = first;
+                }
+            }
+            let original_last_vpos = if was_reflowed {
+                None
+            } else {
+                para.line_segs.last().map(|s| s.vertical_pos)
+            };
+            // 문단의 첫 LINE_SEG vpos를 running_vpos로 갱신
+            if let Some(first_seg) = para.line_segs.first_mut() {
+                first_seg.vertical_pos = running_vpos;
+            }
+            // 문단 내 LINE_SEG vpos 재계산 (문단 내 누적)
+            // TAC 표가 lh에 포함된 경우: 다음 줄 vpos = th + ls (HWP 동작)
+            let mut inner_vpos = running_vpos;
+            for seg in para.line_segs.iter_mut() {
+                seg.vertical_pos = inner_vpos;
+                let advance = if seg.line_height > seg.text_height && seg.text_height > 0 {
+                    // lh가 th보다 큼 = TAC 컨트롤 높이 포함 → th 기준 누적
+                    seg.text_height + seg.line_spacing
+                } else {
+                    seg.line_height + seg.line_spacing
+                };
+                inner_vpos = inner_vpos + advance;
+            }
+            // 비-TAC TopAndBottom Picture/Table: 개체 높이를 vpos에 반영
+            for ctrl in para.controls.iter() {
+                let (obj_height, obj_v_offset, obj_margin_top, obj_margin_bottom) = match ctrl {
+                    Control::Picture(p)
+                        if !p.common.treat_as_char
+                            && matches!(
+                                p.common.text_wrap,
+                                crate::model::shape::TextWrap::TopAndBottom
+                            )
+                            && p.common.height > 0 =>
+                    {
+                        (
+                            p.common.height as i32,
+                            p.common.vertical_offset as i32,
+                            0,
+                            0,
+                        )
+                    }
+                    Control::Table(t)
+                        if !t.common.treat_as_char
+                            && matches!(
+                                t.common.text_wrap,
+                                crate::model::shape::TextWrap::TopAndBottom
+                            )
+                            && t.common.height > 0
+                            && t.raw_ctrl_data.is_empty() =>
+                    {
+                        (
+                            t.common.height as i32,
+                            t.common.vertical_offset as i32,
+                            t.outer_margin_top as i32,
+                            t.outer_margin_bottom as i32,
+                        )
+                    }
+                    _ => continue,
+                };
+                let obj_total = obj_height + obj_v_offset + obj_margin_top + obj_margin_bottom;
+                let seg_lh_total: i32 = para
+                    .line_segs
+                    .iter()
+                    .map(|s| s.line_height + s.line_spacing)
+                    .sum();
+                // [#2279 성분②] 한글 저장 관례는 두 가지가 혼재한다
+                // (같은 문서 안에서도, 36372309 실측):
+                //   (a) 개체-선행: host_first = prev_end + obj_total,
+                //       host 줄박스는 개체 **아래** 별도 (결재 코호트:
+                //       host_v 17640 = 표+om, gap 1920 = lh+ls)
+                //   (b) lh-포함: host lh 가 개체를 포함 (TAC/#2243 앵커)
+                // 종전 max 모델(초과분만 가산)은 (a)의 host 줄박스를
+                // 흡수해 사다리를 -lh-ls 압축, 후속 vpos-snap 이 그만큼
+                // 과소 좌표로 고착됐다(footer 오차 성분②). 판별은
+                // lead = 저장 host_first − 직전 원본 문단의 저장 last_end:
+                // lead ≈ obj_total → (a) → obj_total 별도 가산 / 그 외
+                // (판별 불가·합성 이웃 포함) → 종전 max 모델(보수).
+                let lead = if !was_reflowed {
+                    let host_first = orig_span.get(pi).copied().flatten().map(|s| s.0);
+                    let prev_end = if pi == 0 {
+                        Some(0)
+                    } else {
+                        orig_span.get(pi - 1).copied().flatten().map(|s| s.1)
+                    };
+                    match (host_first, prev_end) {
+                        (Some(h), Some(p)) => Some(h - p),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let object_precedes_host_line = lead.is_some_and(|l| (l - obj_total).abs() <= 60);
+                if object_precedes_host_line {
+                    inner_vpos += obj_total;
+                } else if obj_total > seg_lh_total {
+                    inner_vpos += obj_total - seg_lh_total;
+                }
+            }
+            running_vpos = inner_vpos;
+            if let Some(v) = original_last_vpos {
+                prev_stored_last_vpos = v;
             }
         }
     }
@@ -1875,6 +2014,157 @@ mod validate_linesegs_tests {
             doc.sections[0].paragraphs[0].text.is_empty(),
             "안내문이 제거돼 빈 텍스트여야 함"
         );
+    }
+
+    /// [2026-09-06] HWPX 구멍 메우기 — linesegarray 가 빠진(합성) 문단만 vpos 를 채우고, 원본 문단의
+    /// 저장 vpos 는 그대로 둔다. 사업수행계획서 hwpx(1,066 문단 중 5개 누락)에서 종전 "구역 전체 재계산"이
+    /// 줄이 겹쳐 저장된 첫 문단(0..1352·500..2524)을 3376 으로 늘려 1000HU 를 잃고 80쪽(한글 82)이 됐다.
+    #[test]
+    fn hwpx_hole_fill_keeps_stored_vpos_and_fills_only_reflowed() {
+        fn seg(vpos: i32, lh: i32, ls: i32) -> LineSeg {
+            LineSeg {
+                vertical_pos: vpos,
+                line_height: lh,
+                text_height: lh,
+                baseline_distance: (lh as f64 * 0.85) as i32,
+                line_spacing: ls,
+                segment_width: 48188,
+                tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
+                ..Default::default()
+            }
+        }
+        let mut doc = Document::default();
+        let mut section = Section::default();
+        // p0: 줄 둘이 겹쳐 저장(0..1352, 500..2524) — 한컴 저장 관례. 끝 = 마지막 줄 2524.
+        section.paragraphs.push(Paragraph {
+            text: "표지".to_string(),
+            line_segs: vec![seg(0, 900, 452), seg(500, 1500, 524)],
+            ..Default::default()
+        });
+        // p1: 저장 first 3024 = 직전 끝 2524 + 위 간격 500.
+        section.paragraphs.push(Paragraph {
+            text: "제목".to_string(),
+            line_segs: vec![seg(3024, 1200, 420)],
+            ..Default::default()
+        });
+        // p2: linesegarray 없음(구멍) — 합성 대상.
+        section.paragraphs.push(Paragraph {
+            text: "한글이 아직 조판하지 않은 문단".to_string(),
+            ..Default::default()
+        });
+        // p3: 원본, 저장 vpos 9100(구멍 뒤 문단 — 새 쪽 좌표). 그대로여야 한다.
+        section.paragraphs.push(Paragraph {
+            text: "다음".to_string(),
+            line_segs: vec![seg(9100, 1300, 520)],
+            ..Default::default()
+        });
+        doc.sections.push(section);
+        let styles = resolve_styles(&doc.doc_info, DEFAULT_DPI);
+
+        DocumentCore::reflow_zero_height_paragraphs(&mut doc, &styles, DEFAULT_DPI, true, true);
+
+        let ps = &doc.sections[0].paragraphs;
+        assert_eq!(
+            ps[0]
+                .line_segs
+                .iter()
+                .map(|s| s.vertical_pos)
+                .collect::<Vec<_>>(),
+            vec![0, 500],
+            "원본 문단의 줄 vpos 는 불변(종전 재계산은 두 번째 줄을 1352 로 다시 쌓았다)"
+        );
+        assert_eq!(
+            ps[1].line_segs[0].vertical_pos, 3024,
+            "원본 문단의 저장 vpos 불변(종전 재계산은 2024 로 덮었다)"
+        );
+        assert!(!ps[2].line_segs.is_empty(), "구멍 문단은 합성 줄을 가진다");
+        assert_eq!(
+            ps[2].line_segs[0].vertical_pos,
+            3024 + 1200 + 420,
+            "구멍은 직전 문단 끝(+위 간격 0)에 이어 붙는다"
+        );
+        assert!(
+            ps[2].line_segs[0].tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0,
+            "합성 줄은 구현속성 표식을 가진다"
+        );
+        assert_eq!(
+            ps[3].line_segs[0].vertical_pos, 9100,
+            "구멍 뒤 원본 문단의 저장 vpos(새 쪽 좌표)는 불변"
+        );
+    }
+
+    /// 미계산 줄(줄 1개·높이 0)이 저장된 문서는 저장 사다리를 믿지 않고 구역을 재계산한다 —
+    /// 뒤 문단의 저장 vpos(9100)가 그대로 남으면 안 된다(issue2019 부동 폼: 신뢰 시 27쪽, 재계산 19쪽).
+    #[test]
+    fn hwpx_uncomputed_seg_sends_section_to_recompute() {
+        fn seg(vpos: i32, lh: i32, ls: i32) -> LineSeg {
+            LineSeg {
+                vertical_pos: vpos,
+                line_height: lh,
+                text_height: lh,
+                baseline_distance: (lh as f64 * 0.85) as i32,
+                line_spacing: ls,
+                segment_width: 48188,
+                tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
+                ..Default::default()
+            }
+        }
+        let mut doc = Document::default();
+        let mut section = Section::default();
+        section.paragraphs.push(Paragraph {
+            text: "표지".to_string(),
+            line_segs: vec![seg(0, 1200, 420)],
+            ..Default::default()
+        });
+        // 미계산 자리표시자: 줄 1개, 높이 0 (생성기가 남긴 것)
+        section.paragraphs.push(Paragraph {
+            text: "생성기 문단".to_string(),
+            line_segs: vec![LineSeg::default()],
+            ..Default::default()
+        });
+        section.paragraphs.push(Paragraph {
+            text: "다음".to_string(),
+            line_segs: vec![seg(9100, 1300, 520)],
+            ..Default::default()
+        });
+        doc.sections.push(section);
+        let styles = resolve_styles(&doc.doc_info, DEFAULT_DPI);
+        DocumentCore::reflow_zero_height_paragraphs(&mut doc, &styles, DEFAULT_DPI, true, true);
+        let ps = &doc.sections[0].paragraphs;
+        assert!(ps[1].line_segs[0].line_height > 0, "미계산 줄은 합성된다");
+        let end1 = ps[1]
+            .line_segs
+            .last()
+            .map(|l| l.vertical_pos + l.line_height + l.line_spacing)
+            .unwrap();
+        assert_eq!(
+            ps[2].line_segs[0].vertical_pos, end1,
+            "재계산 경로: 뒤 문단은 저장 9100 이 아니라 누적 좌표를 받는다"
+        );
+    }
+
+    /// 전 문단이 구멍인 생성계 문서는 종전 재계산과 같은 누적 쌓기가 된다(0 → 첫 문단 높이 → …).
+    #[test]
+    fn hwpx_hole_fill_all_holes_stack_cumulatively() {
+        let mut doc = Document::default();
+        let mut section = Section::default();
+        for t in ["가", "나", "다"] {
+            section.paragraphs.push(Paragraph {
+                text: t.to_string(),
+                ..Default::default()
+            });
+        }
+        doc.sections.push(section);
+        let styles = resolve_styles(&doc.doc_info, DEFAULT_DPI);
+        DocumentCore::reflow_zero_height_paragraphs(&mut doc, &styles, DEFAULT_DPI, true, true);
+        let ps = &doc.sections[0].paragraphs;
+        let end = |p: &Paragraph| {
+            let l = p.line_segs.last().expect("합성 줄");
+            l.vertical_pos + l.line_height + l.line_spacing
+        };
+        assert_eq!(ps[0].line_segs[0].vertical_pos, 0);
+        assert_eq!(ps[1].line_segs[0].vertical_pos, end(&ps[0]));
+        assert_eq!(ps[2].line_segs[0].vertical_pos, end(&ps[1]));
     }
 
     /// 텍스트는 있는데 line_segs 가 비어있는 문단 — LinesegArrayEmpty 감지

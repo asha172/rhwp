@@ -156,7 +156,10 @@ pub fn parse_paragraph(records: &[Record]) -> Result<Paragraph, BodyTextError> {
                 para.char_shapes = parse_para_char_shape(&record.data);
             }
             tags::HWPTAG_PARA_LINE_SEG => {
-                para.line_segs = parse_para_line_seg(&record.data);
+                let segs = parse_para_line_seg(&record.data);
+                // 전부-0 배열을 부재로 정규화한 경우(#2070) 표식 — 로딩 뒤 vpos 보정이 "배열 부재(구멍)"와 가른다.
+                para.line_segs_zeroed = segs.is_empty() && record.data.len() >= 36;
+                para.line_segs = segs;
             }
             tags::HWPTAG_PARA_RANGE_TAG => {
                 para.range_tags = parse_para_range_tag(&record.data);
