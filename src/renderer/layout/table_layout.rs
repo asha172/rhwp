@@ -365,6 +365,12 @@ pub(crate) struct RowCutResult {
 pub(super) struct CellUnit {
     /// 유닛 높이 (px).
     height: f64,
+    /// `height` 에 포함된 **뒤 줄간격**(px). 텍스트 줄 유닛만 > 0, 나머지(중첩 표 행·원자·빈 spacer)는 0.
+    /// 한글은 조각의 마지막 줄을 뒤 줄간격 없이 쪽에 맞춘다(자기 줄간격은 본문 밖으로 나가도 됨 — 최상위 문단
+    /// 규칙과 같고, synam-001 2행 첫 조각 저장 y 가 19줄×1100 + 18×880 = 36740HU 로 끝난다). 컷 walk 의
+    /// 맞춤 판정·컷 조각 소비 높이·컷 조각 콘텐츠 높이는 마지막 유닛에서 이 값을 뺀다. 행 전체 높이는 불변.
+    /// 문단 단위 유닛(중첩 표 혼합 문단 `para_h`)은 0 으로 두어 면제하지 않는다(보수).
+    trailing_ls: f64,
     /// 이 유닛 앞에 vpos 리셋(셀 내부 페이지 분할)이 있는가.
     hard_break_before: bool,
     vpos_gap_before: bool,
@@ -2263,7 +2269,22 @@ impl LayoutEngine {
         let (pad_top, pad_bottom) = if cell.height < 0x80000000 {
             let cell_h_px = hwpunit_to_px(cell.height as i32, self.dpi);
             let total_v_pad = pad_top + pad_bottom;
-            if cell_h_px > 0.0 && total_v_pad >= cell_h_px {
+            // [2026-09-05] 선언 셀높이가 첫 줄 상자(저장 lineseg lh)조차 못 담으면 그 선언은 권위가 없다 —
+            // 한글은 행을 내용만큼 키우고 안여백을 깎지 않는다(측정기 required_height 의 `content ≤ cell_h`
+            // 조건과 같은 뜻). 종전엔 무조건 깎아 분만취약지 sec2 첫 표 0행(선언 282HU=3.76px, 줄 950HU=12.67px,
+            // 표 안여백 566×2)이 컷 산식에서 14.5px(측정기 27.8px)이 되어 typeset 제목행 예약·컷 조각 렌더가
+            // 13.3px 과소했다(연속 쪽 4행 17줄 vs 한컴 16줄의 세 뿌리 중 하나). 저장 lineseg 없는 셀은 종전대로.
+            let first_line_px = cell
+                .paragraphs
+                .iter()
+                .filter_map(|p| p.line_segs.first())
+                .find(|s| {
+                    s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                        && s.line_height > 0
+                })
+                .map(|s| hwpunit_to_px(s.line_height, self.dpi));
+            let declared_holds_text = first_line_px.is_none_or(|lh| lh <= cell_h_px);
+            if cell_h_px > 0.0 && total_v_pad >= cell_h_px && declared_holds_text {
                 let max_v_pad = cell_h_px * 0.5;
                 let scale = max_v_pad / total_v_pad;
                 (pad_top * scale, pad_bottom * scale)
@@ -5536,6 +5557,7 @@ impl LayoutEngine {
                     let h = non_inline_h.min(FILLER_UNIT_PX);
                     units.push(CellUnit {
                         height: h,
+                        trailing_ls: 0.0,
                         hard_break_before: false,
                         vpos_gap_before: false,
                         para_idx,
@@ -5559,6 +5581,7 @@ impl LayoutEngine {
             }
             units.push(CellUnit {
                 height: non_inline_h,
+                trailing_ls: 0.0,
                 hard_break_before: false,
                 vpos_gap_before: false,
                 para_idx,
@@ -5851,11 +5874,40 @@ impl LayoutEngine {
                         .cells
                         .iter()
                         .all(|c| c.paragraphs.iter().all(|p| p.line_segs.is_empty()));
-                    let rhs = if nt_all_no_ls {
+                    // [2026-09-06] 호스트 문단의 저장 lineseg lh 가 중첩 표 선언 높이(컨트롤 h)를 담으면 한컴이
+                    // 그 표를 선언대로(행 선언 + 바깥여백) 배치했다는 파일 증언이다 → 선언-fit(성장 전용). 콘텐츠
+                    // 기준은 저장 lh 가 선언보다 작을 때(자기-export 왕복 등)만. 분만취약지 sec2 첫 표 (3,3):
+                    // 저장 lh 26282 = 컨트롤 h 26282 인데 콘텍츠 기준 25710 → 연속분 −7.6px → 4행 컷 한 줄 과다.
+                    let host_lh_attests_declared = nt.common.height < 0x8000_0000
+                        && p.line_segs.first().is_some_and(|s| {
+                            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                                && s.line_height > 0
+                                && i64::from(s.line_height) + 10 >= i64::from(nt.common.height)
+                        });
+                    let rhs = if nt_all_no_ls || host_lh_attests_declared {
                         self.resolve_row_heights(nt, ncol, nrow, None, styles, true)
                     } else {
                         self.resolve_row_heights_for_content(nt, ncol, nrow, None, styles, true)
                     };
+                    // [2026-09-06] 중첩 표 줄도 한 줄이다 — 저장 seg (y, lh=표 높이, sb) 의 뒤 줄간격을 마지막 중첩 행
+                    // 뒤에 둔다(텍스트 줄과 같은 포함 규칙: 셀 마지막 문단은 제외, 파일 증언 예외 동일). 분만 (3,3):
+                    // seg (0, 26282, 540) 의 540HU(7.2px)가 종전엔 어디에도 없어 다음 문단이 7.2px 위에 놓였다.
+                    let nested_line_ls = p
+                        .line_segs
+                        .first()
+                        .filter(|s| {
+                            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                        })
+                        .map(|s| hwpunit_to_px(s.line_spacing.max(0), self.dpi))
+                        .or_else(|| comp.lines.first().map(|l| hwpunit_to_px(l.line_spacing.max(0), self.dpi)))
+                        .unwrap_or(0.0);
+                    let nested_is_block_rowbreak = matches!(
+                        table.page_break,
+                        crate::model::table::TablePageBreak::RowBreak
+                    ) && !table.common.treat_as_char;
+                    let include_nested_trailing_ls = (!is_last_para
+                        || (para_count > 1 && !cell_flow_is_file_attested))
+                        && (!is_last_para || !nested_is_block_rowbreak);
                     // [빈 조각 정밀화 2026-08-29] 행별 실글자 유무 — 격자만 그려지는 빈
                     // 기입란 행이 has_content=참으로 잡히면 "빈 종단 조각 기각"(typeset)과
                     // 빈 조각 흡수가 모두 막힌다(실측 P-HIS p.198: 격자 25개·글자 0의
@@ -5897,6 +5949,9 @@ impl LayoutEngine {
                         }
                         if ri + 1 == nrow {
                             trail_extra += om_bot + spacing_after;
+                            if include_nested_trailing_ls {
+                                trail_extra += nested_line_ls;
+                            }
                         }
                         let uh = *rh + lead_extra + trail_extra;
                         // [rnd30 2026-08-31] 이 행을 아래한글이 두 쪽에 나눠 뒀다는 저장
@@ -5915,8 +5970,13 @@ impl LayoutEngine {
                             None => vec![(uh, 0.0)],
                         };
                         for (fi, (fh, frag_off)) in frag_heights.into_iter().enumerate() {
+                            // 단일 유닛(분할 없음) 또는 분할의 뒤 조각만 trail_extra 를 싣는다.
+                            let frag_off_is_trailing = frag_split.is_none() || fi == 1;
                             units.push(CellUnit {
                                 height: fh,
+                                // [A 확장 2026-09-06] 중첩 표 줄의 뒤 줄간격(③)은 텍스트 줄과 같이 컷 끝에서 제외 — 마지막 행
+                                // (분할 행이면 뒤 조각)에만 실린다. synam 실측: 컷 조각 마지막 줄은 줄 상자만.
+                                trailing_ls: if ri + 1 == nrow && include_nested_trailing_ls && frag_off_is_trailing { nested_line_ls } else { 0.0 },
                                 hard_break_before: hard_break_before && fi == 0,
                                 vpos_gap_before: vpos_gap_before && fi == 0,
                                 para_idx: pi,
@@ -6001,6 +6061,7 @@ impl LayoutEngine {
                             }
                             units.push(CellUnit {
                                 height: uh,
+                                trailing_ls: 0.0,
                                 hard_break_before,
                                 vpos_gap_before,
                                 para_idx: pi,
@@ -6098,6 +6159,7 @@ impl LayoutEngine {
                         }
                         units.push(CellUnit {
                             height: lh,
+                            trailing_ls: if include_trailing_ls { ls } else { 0.0 },
                             hard_break_before,
                             vpos_gap_before,
                             para_idx: pi,
@@ -6188,6 +6250,7 @@ impl LayoutEngine {
                         for (h, trailing, content_h) in fragment_heights {
                             units.push(CellUnit {
                                 height: h,
+                                trailing_ls: 0.0,
                                 hard_break_before: false,
                                 vpos_gap_before: false,
                                 para_idx: pi,
@@ -6333,6 +6396,7 @@ impl LayoutEngine {
                 }
                 units.push(CellUnit {
                     height: para_h,
+                    trailing_ls: 0.0,
                     // [Task #1488] 비가시 빈 문단(중첩표 없음)의 오버레이 리셋은 페이지를
                     // 강제 분할하지 않는다 — 여분 빈 연속 페이지 방지. 중첩표가 있으면
                     // 가시 콘텐츠를 가지므로 리셋 보존.
@@ -6430,6 +6494,7 @@ impl LayoutEngine {
                     }
                     units.push(CellUnit {
                         height: lh,
+                        trailing_ls: if include_trailing_ls { ls } else { 0.0 },
                         // [Task #1488] 비가시(빈 텍스트) 오버레이 스페이서 문단이 만든 vpos
                         // 리셋은 페이지를 강제 분할하지 않는다. 셀 안에서 본문 텍스트 위에
                         // 겹쳐 놓인 빈 문단(동일/역방향 vpos)들이 리셋마다 페이지를 1장씩
@@ -6535,6 +6600,15 @@ impl LayoutEngine {
                     let units_total: f64 = units.iter().map(|u| u.height).sum();
                     let runs_total: f64 = runs.iter().map(|r| r.height_px).sum();
                     let ratio = runs_total / units_total.max(1.0);
+                    if std::env::var("RHWP_DIAG_RESCALE").is_ok() {
+                        let run_sums: Vec<String> = (0..runs.len())
+                            .map(|k| format!("{:.1}/{:.1}", runs[k].height_px, units[bounds[k]..bounds[k + 1]].iter().map(|u| u.height).sum::<f64>()))
+                            .collect();
+                        eprintln!(
+                            "DIAG_RESCALE r={} c={} runs_total={:.1} units_total={:.1} ratio={:.3} apply={} run(file/units)={:?}",
+                            cell.row, cell.col, runs_total, units_total, ratio, ratio > 0.90 && ratio < 1.25, run_sums
+                        );
+                    }
                     if ratio > 0.90 && ratio < 1.25 {
                         for k in 0..runs.len() {
                             let (s, e) = (bounds[k], bounds[k + 1]);
@@ -6990,7 +7064,7 @@ impl LayoutEngine {
                     hit_hard_break = true;
                     break;
                 }
-                if j > start && h + u.height > avail_height {
+                if j > start && h + u.height - u.trailing_ls > avail_height {
                     // [분만 2026-08-30] 꼬리 grace 는 텍스트 줄 전용 — 중첩 표 유닛은 제외.
                     // 중첩 표의 행(특히 머리행)이 이 120px grace 로 예산을 넘겨 소비되면
                     // 쪽 하단에 잘린 행 sliver 가 그려진다(분만취약지 개정사항 표 p.9:
@@ -7057,8 +7131,14 @@ impl LayoutEngine {
             if j < units.len() {
                 fully_consumed = false;
             }
-            if h > consumed_height {
-                consumed_height = h;
+            // 컷 조각(j < len)의 소비는 마지막 유닛의 뒤 줄간격을 빼고 센다 — 맞춤 판정과 같은 양.
+            let h_extent = if j < units.len() && j > start {
+                h - units[j - 1].trailing_ls
+            } else {
+                h
+            };
+            if h_extent > consumed_height {
+                consumed_height = h_extent;
             }
             end_cut.push(j);
             starts.push(start);
@@ -7232,7 +7312,7 @@ impl LayoutEngine {
                     hit_hard_break = true;
                     break;
                 }
-                if j > start && h + u.height > avail_height {
+                if j > start && h + u.height - u.trailing_ls > avail_height {
                     // [분만 2026-08-30] advance_row_cut 과 동일 — 중첩 표 유닛은 꼬리
                     // grace 제외(잘린 중첩 행 sliver 방지, 분만 p.9 실측 95.0px).
                     let visible_tail_before_spacer = relaxed_hard_break
@@ -7294,8 +7374,14 @@ impl LayoutEngine {
             if j < units.len() {
                 fully_consumed = false;
             }
-            if h > consumed_height {
-                consumed_height = h;
+            // 컷 조각(j < len)의 소비는 마지막 유닛의 뒤 줄간격을 빼고 센다 — 맞춤 판정과 같은 양.
+            let h_extent = if j < units.len() && j > start {
+                h - units[j - 1].trailing_ls
+            } else {
+                h
+            };
+            if h_extent > consumed_height {
+                consumed_height = h_extent;
             }
             // [#2097 진단] 셀별 walk 결과 — 동작 불변.
             if std::env::var("RHWP_DIAG_BLKCUT").is_ok() {
@@ -7442,7 +7528,7 @@ impl LayoutEngine {
                     hit_hard_break = true;
                     break;
                 }
-                if j > start && h + u.height > cell_budget {
+                if j > start && h + u.height - u.trailing_ls > cell_budget {
                     // [#1921] sliver 흡수 — advance_row_block_cut 의 예산 정지와 동일.
                     // 직후 tolerance 안의 저장 hard-break(한글 실제 페이지 경계)까지
                     // 흡수해, 다음 fragment 가 극소 잔여 sliver 페이지가 되는 것을 막는다.
@@ -7465,8 +7551,13 @@ impl LayoutEngine {
             if j < units.len() {
                 fully_consumed = false;
             }
-            if h > 0.0 {
-                consumed_height = consumed_height.max(row_offset + h);
+            let h_extent = if j < units.len() && j > start {
+                h - units[j - 1].trailing_ls
+            } else {
+                h
+            };
+            if h_extent > 0.0 {
+                consumed_height = consumed_height.max(row_offset + h_extent);
             }
             // [#2097 진단] 오프셋 walk 셀별 결과 — 동작 불변.
             if std::env::var("RHWP_DIAG_BLKCUT").is_ok() {
@@ -7609,7 +7700,10 @@ impl LayoutEngine {
         for (i, units) in cell_units_all.iter().enumerate() {
             let start = starts[i];
             let end = end_cut[i];
-            let h: f64 = units[start..end].iter().map(|u| u.height).sum();
+            let mut h: f64 = units[start..end].iter().map(|u| u.height).sum();
+            if end < units.len() && end > start {
+                h -= units[end - 1].trailing_ls;
+            }
             let off = row_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
             // row_offsets 변형은 원래도 h>0 일 때만 offset 을 더했다 — 그 규칙을 따른다.
             let cand = if row_offsets.is_some() {
@@ -7805,7 +7899,10 @@ impl LayoutEngine {
                 .copied()
                 .unwrap_or(units.len())
                 .clamp(su, units.len());
-            let content: f64 = units[su..eu].iter().map(|u| u.height).sum();
+            let mut content: f64 = units[su..eu].iter().map(|u| u.height).sum();
+            if eu < units.len() && eu > su {
+                content -= units[eu - 1].trailing_ls;
+            }
             let (_, _, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
             let h = content + pad_top + pad_bottom;
             // [#2287 진단] start_cut 적용 잔여 평가 분해 — 동작 불변.
@@ -7846,7 +7943,10 @@ impl LayoutEngine {
         let units = self.cell_units(cell, table, styles);
         let su = start_unit.min(units.len());
         let eu = end_unit.clamp(su, units.len());
-        let content: f64 = units[su..eu].iter().map(|u| u.height).sum();
+        let mut content: f64 = units[su..eu].iter().map(|u| u.height).sum();
+        if eu < units.len() && eu > su {
+            content -= units[eu - 1].trailing_ls;
+        }
         if content <= 0.0 {
             return 0.0;
         }
@@ -7971,7 +8071,7 @@ impl LayoutEngine {
         let units = self.cell_units(cell, table, styles);
         let mut n = 0usize;
         let mut h = 0.0f64;
-        while n < units.len() && h + units[n].height <= budget + EPS {
+        while n < units.len() && h + units[n].height - units[n].trailing_ls <= budget + EPS {
             h += units[n].height;
             n += 1;
         }
@@ -8382,8 +8482,11 @@ impl LayoutEngine {
             } else {
                 self.mixed_nested_flow_extra_from_cut(cell, table, styles, su, eu)
             };
-            let content: f64 =
+            let mut content: f64 =
                 units[su..eu].iter().map(|u| u.height).sum::<f64>() + mixed_nested_extra;
+            if eu < units.len() && eu > su {
+                content -= units[eu - 1].trailing_ls;
+            }
             let (_, _, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
             let has_visible_cut = units[su..eu]
                 .iter()
@@ -8428,6 +8531,14 @@ impl LayoutEngine {
                 // 분할 행 — cell.height 강제 없음.
                 content + pad_cell
             };
+            // [진단 2026-09-05] 컷 산식 셀 높이 분해 — 측정기(27.8)와 컷(14.5)이 갈리는 0행 추적용. 동작 불변.
+            if std::env::var("RHWP_DIAG_RCH").is_ok() {
+                eprintln!(
+                    "DIAG_RCH r={} c={} whole={} su={} eu={}/{} content={:.2} pad_top={:.2} pad_bottom={:.2} pad_cell={:.2} cell_h={:.2} label={} aim={} cellpad_t={} cellpad_b={} tblpad_t={} tblpad_b={} h={:.2}",
+                    cell.row, cell.col, is_whole_row, su, eu, units.len(), content, pad_top, pad_bottom, pad_cell, cell_h_px,
+                    no_ls_label_cell, cell.apply_inner_margin, cell.padding.top, cell.padding.bottom, table.padding.top, table.padding.bottom, h
+                );
+            }
             if h > max_h {
                 max_h = h;
             }

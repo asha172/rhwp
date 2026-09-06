@@ -555,6 +555,11 @@ struct TypesetState {
     /// 직전 `vpos_snap_current_height` 가 현 문단 위치를 저장 vpos 로 실제로 옮겼는가(page/lazy 불문).
     /// 옮겼다면 그 자리는 저장 좌표에서 나온 것이라 누적 드리프트가 없다 — 안전 마진 면제 근거.
     vpos_last_snap_moved: bool,
+    /// 직전에 배치한 항목이 **저장 lineseg 로 전진한 글자처럼 취급 표 호스트**인가(표 한 줄 호스트·표 실측 ≤ 저장 lh).
+    /// 그 전진(저장 lh + 저장 줄간격)은 렌더러 layout_table_item 도 같은 값을 쓰므로 누적 드리프트가 없다 — 안전 마진 면제 근거.
+    vpos_prev_tac_stored_advance: bool,
+    /// 위 플래그의 항목 단위 임시값(TAC 배치 끝에서 세우고, 메인 루프가 항목 뒤에 옮긴다).
+    tac_stored_advance_pending: bool,
     vpos_prev_layout_para: Option<usize>,
     vpos_prev_partial_table: bool,
     /// 컬럼 시작 시점의 current_height (page_path anchor — 렌더러 col_anchor_y 대응).
@@ -1896,6 +1901,8 @@ impl TypesetState {
             vpos_page_base_stored: false,
             vpos_ladder_dirty: false,
             vpos_last_snap_moved: false,
+            vpos_prev_tac_stored_advance: false,
+            tac_stored_advance_pending: false,
             vpos_prev_layout_para: None,
             vpos_prev_partial_table: false,
             vpos_col_anchor: 0.0,
@@ -3971,6 +3978,8 @@ impl TypesetEngine {
             // 렌더러 build_single_column: 매 항목 후 prev_layout_para 갱신, 표/Shape/
             // PartialTable 배치 후 page/lazy base 무효화(LINE_SEG lh 가 개체 높이를
             // 반영 못 해 drift 유발 → 직후 paragraph 는 lazy 역산으로 재산출). 단단 전용.
+            // [2026-09-05] 직전 항목의 "저장 줄 전진 tac 호스트" 표시를 다음 문단으로 넘긴다(항목 단위).
+            st.vpos_prev_tac_stored_advance = std::mem::take(&mut st.tac_stored_advance_pending);
             if st.col_count == 1 {
                 st.vpos_prev_layout_para = Some(para_idx);
                 // [#2243] 저장-앵커 사다리 dirty 태깅: 저장 lineseg 없는 문단(생성기
@@ -11502,6 +11511,7 @@ impl TypesetEngine {
             0.0
         } else if (st.vpos_page_base_stored && st.vpos_page_base.is_some())
             || st.vpos_last_snap_moved
+            || st.vpos_prev_tac_stored_advance
         {
             // [#2243] 현재 위치가 **저장** lineseg page-path 앵커로 스냅된 상태면
             // 누적 drift 가 정의상 없으므로 safety 마진을 면제한다 (#361 의
@@ -11512,6 +11522,11 @@ impl TypesetEngine {
             //   그 자리는 저장 좌표에서 나온 것이다. 2022년 국립국어원 p39: 파일은 3쪽 바닥에 35HU 차로
             //   들어가고 rhwp 산식(878.16+53.33=931.49 ≤ 933.55)도 2px 여유인데 마진 4px 가 기각해
             //   35쪽 문서가 36쪽으로 밀렸다 — hff 가 위 간격을 포함하게 된 뒤(F1b R2) 드러난 과보수.
+            // ★저장 줄로 전진한 글자처럼 취급 표 바로 뒤도 같다(2026-09-05): 표 호스트 전진 = 저장 lh +
+            //   저장 줄간격이고 렌더러도 같은 값으로 전진한다(표 뒤에는 base 가 무효화돼 스냅이 안
+            //   움직이므로 위 면제가 닿지 않는다). 국립국어원 p39: 표 뒤 간격을 파일대로(ls 전체) 전진하자
+            //   ch 879.75 + hff 53.33 = 933.08 ≤ 933.55 — 파일 여유 35HU(0.47px) 와 정확히 같은데 마진 4px
+            //   가 기각해 36쪽으로 밀렸다.
             0.0
         } else {
             layout_drift_safety_px
@@ -13390,7 +13405,13 @@ impl TypesetEngine {
             && st.pages.len() == page_count_before
         {
             let height_added = st.current_height - height_before;
-            // tac_seg_total 계산: 각 TAC 표의 max(seg.lh, 실측높이) + ls/2
+            // tac_seg_total 계산: 각 TAC 표의 max(seg.lh, 실측높이) + 저장 줄간격 **전체**.
+            // 종전 ls/2 는 근거 없는 절반이었다(2026-09-05): 한글은 글자처럼 취급 표 줄 뒤에도
+            // 저장 space_below 전체를 두고 다음 문단을 놓는다(코퍼스 .hwp 텍스트 없는 tac 호스트
+            // 876건 전부 전체, 절반 0건) — 렌더러 layout_table_item 도 seg.line_spacing 전체를
+            // 더한다. 절반이면 typeset 만 ls/2 덜 전진해 표 뒤 문단 쪽 판정이 렌더러·한컴과
+            // 갈린다(110215 p311 표 뒤 p312: 960/2=480HU 차로 한컴은 다음 쪽, rhwp 는 같은 쪽).
+            // 음수 ls(고정 줄간격)도 렌더러와 같이 부호 그대로 전체를 더한다.
             let mut tac_seg_total = 0.0;
             let mut tac_idx = 0;
             for (ci, c) in para.controls.iter().enumerate() {
@@ -13404,8 +13425,8 @@ impl TypesetEngine {
                                 .map(|mt| mt.total_height)
                                 .unwrap_or(0.0);
                             let effective_h = seg_lh.max(mt_h);
-                            let ls_half = hwpunit_to_px(seg.line_spacing, self.dpi) / 2.0;
-                            tac_seg_total += effective_h + ls_half;
+                            let ls_full = hwpunit_to_px(seg.line_spacing, self.dpi);
+                            tac_seg_total += effective_h + ls_full;
                         }
                         tac_idx += 1;
                     }
@@ -13984,6 +14005,15 @@ impl TypesetEngine {
         if is_tac && fmt.total_height > fmt.height_for_fit && !has_post_text {
             st.current_height += fmt.total_height - fmt.height_for_fit;
         }
+        // [2026-09-05] 이 표 호스트의 흐름 전진이 저장 줄(lh + ls)에서 왔으면 표시한다 — 다음 문단의
+        // 안전 마진 면제 근거(렌더러 layout_table_item 도 저장 lh·ls 로 전진해 두 엔진이 같은 값).
+        // 조건: 글자처럼 취급 · 저장 lineseg 있음 · 표 한 줄짜리 호스트 · 표 실측이 저장 lh 를 넘지 않음
+        // (넘으면 전진이 실측치라 드리프트 가능 → 종전대로 마진 유지).
+        st.tac_stored_advance_pending = is_tac
+            && !has_post_text
+            && fmt.line_heights.len() == 1
+            && !crate::renderer::para_has_no_stored_line_segs(para)
+            && table_total_height <= fmt.height_for_fit + 0.01;
         // [#2243 진단] 배치 종료 시 누적 — 동작 불변.
         if std::env::var("RHWP_DIAG_TAC").is_ok() {
             eprintln!(

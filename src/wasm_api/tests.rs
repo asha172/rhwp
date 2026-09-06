@@ -24778,12 +24778,13 @@ fn issue2214_scoped_cache_coherence_preserves_transient_pagination() {
         let flushed_bounds_h = flushed_rect_json["cellBounds"]["h"]
             .as_f64()
             .expect("flushed bounds h");
+        // [2026-09-06 C-3] 945.9 → 938.2: 감시값 셀 안 여백 복원(+1.9) · 조각 높이 = 마지막 줄 상자(−9.6). 사유는 tests/issue_2214_page_local_repaint.rs 참고.
         assert!(
-            (transient_bounds_h - 945.9).abs() <= 0.2,
+            (transient_bounds_h - 938.2).abs() <= 0.2,
             "{label}: transient bounds h={transient_bounds_h}"
         );
         assert!(
-            (flushed_bounds_h - 945.9).abs() <= 0.2,
+            (flushed_bounds_h - 938.2).abs() <= 0.2,
             "{label}: flushed bounds h={flushed_bounds_h}"
         );
         assert_eq!(doc.page_count(), 115, "{label}: page count");

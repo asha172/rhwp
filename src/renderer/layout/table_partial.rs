@@ -2001,6 +2001,23 @@ impl LayoutEngine {
                 };
         }
         let partial_table_height = y_accum;
+        // [진단 2026-09-05] 렌더러가 조각에 실제로 쓰는 행높이 — typeset 소비(TABLE_SPLIT_AVAIL·BLKH)와 대조용. 동작 불변.
+        if std::env::var("RHWP_DIAG_TP").is_ok() {
+            eprintln!(
+                "DIAG_TP start_row={} end_row={} cont={} header_rows={:?} rows={:?} total={:.1} start_cut={:?} end_cut={:?}",
+                start_row,
+                end_row,
+                is_continuation,
+                header_rows,
+                render_rows
+                    .iter()
+                    .map(|&r| (r, (row_heights[r] * 10.0).round() / 10.0))
+                    .collect::<Vec<_>>(),
+                partial_table_height,
+                start_cut,
+                end_cut
+            );
+        }
 
         // 엣지 기반 테두리 수집을 위한 그리드 (렌더링 행 기준)
         let render_row_count = render_rows.len();

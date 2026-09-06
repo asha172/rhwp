@@ -242,9 +242,12 @@ fn issue_2214_warm_deferred_tree_and_cursor_are_exact() {
         );
 
         // 실제 Studio 순서처럼 path-near를 첫 observer로 둔다.
+        // [2026-09-06 C-3] 핀 갱신 945.9 → 938.2, y 344.8/345.6 → 345.8/346.6:
+        // ① 282HU(1mm) 감시값 셀의 안 여백 1.9px 를 더는 누르지 않는다(분만취약지 56셀 실측, 캐럿 +1.0px)
+        // ② 쪽 경계 조각의 높이 = 마지막 줄 상자(뒤 줄간격 9.6px 제외; 파일 전수: 피치를 넘긴 배치 줄 11건·상자 넘김 0건).
         let rect = path_rect(&doc, expected_end);
         assert!(
-            approx_eq(rect.cell_bounds.h, 945.9),
+            approx_eq(rect.cell_bounds.h, 938.2),
             "{label}: deferred edit must retain pre-flush cell bounds: {rect:?}"
         );
         let tree_end = target_tree_end(&doc);
@@ -254,7 +257,7 @@ fn issue_2214_warm_deferred_tree_and_cursor_are_exact() {
             // 최신 devel의 table text baseline 보정 뒤 path-near는 direct보다
             // 0.8px 위의 caret geometry를 반환한다. HWP/HWPX가 같은 기준선을
             // 공유하고 flush 전후에도 이 값이 유지되는지를 고정한다.
-            && approx_eq(rect.y, 344.8)
+            && approx_eq(rect.y, 345.8)
             && approx_eq(rect.height, 16.0)
             && !rect.cell_overflowed;
         eprintln!("#2214 {label}: model={expected_end} tree={tree_end} rect={rect:?}");
@@ -283,9 +286,9 @@ fn issue_2214_cold_representative_queries_are_exact() {
         assert_eq!(target_tree_end(&direct44), INSERT_OFFSET + 44);
         assert_eq!(direct.page_index, 0, "{label}: cold 44 direct page");
         assert!(approx_eq(direct.x, 569.7), "{label}: cold 44 direct x");
-        assert!(approx_eq(direct.y, 345.6), "{label}: cold 44 direct y");
+        assert!(approx_eq(direct.y, 346.6), "{label}: cold 44 direct y");
         assert!(
-            approx_eq(direct.cell_bounds.h, 945.9),
+            approx_eq(direct.cell_bounds.h, 938.2),
             "{label}: cold 44 direct pre-flush bounds"
         );
         assert!(!direct.cell_overflowed, "{label}: cold 44 direct overflow");
@@ -297,9 +300,9 @@ fn issue_2214_cold_representative_queries_are_exact() {
         assert_eq!(target_tree_end(&path50), INSERT_OFFSET + 50);
         assert_eq!(path.page_index, 0, "{label}: cold 50 path page");
         assert!(approx_eq(path.x, 629.7), "{label}: cold 50 path x");
-        assert!(approx_eq(path.y, 344.8), "{label}: cold 50 path y");
+        assert!(approx_eq(path.y, 345.8), "{label}: cold 50 path y");
         assert!(
-            approx_eq(path.cell_bounds.h, 945.9),
+            approx_eq(path.cell_bounds.h, 938.2),
             "{label}: cold 50 path pre-flush bounds"
         );
         assert!(!path.cell_overflowed, "{label}: cold 50 path overflow");
