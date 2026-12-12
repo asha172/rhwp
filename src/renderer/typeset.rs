@@ -11797,6 +11797,19 @@ impl TypesetEngine {
                     )
                 });
 
+        // 저장 좌표와 문단 아래 간격이 없는 HWPX 평문 한 줄은 실제 본문 하단으로 판단한다.
+        // 합성 줄의 보이는 높이가 각주·개체 예약 공간을 뺀 본문 안에 들면
+        // 조판 오차를 위한 여유값 때문에 마지막 줄을 다음 쪽으로 넘기지 않는다.
+        let hwpx_line_fits_body = st.is_hwpx_source
+            && st.col_count == 1
+            && fmt.line_heights.len() == 1
+            && fmt.spacing_after == 0.0
+            && para.line_segs.iter().all(is_synthetic_line_seg)
+            && para.controls.is_empty()
+            && para_has_non_whitespace_text(para)
+            && !st.current_items.is_empty()
+            && st.current_height + fmt.height_for_fit <= st.available_height();
+
         if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
             eprintln!(
                 "DIAG_PARAFIT pi={} ch={:.2} hff={:.2} total={:.2} avail={:.2} fits={} saved_single={} saved_list={} forced_break={:?} lines={} sb={:.2} items={}",
@@ -11817,7 +11830,8 @@ impl TypesetEngine {
         if forced_page_break_line.is_none()
             && (st.current_height + fmt.height_for_fit <= available
                 || saved_single_line_bottom_fits
-                || saved_list_tail_body_vpos_fits)
+                || saved_list_tail_body_vpos_fits
+                || hwpx_line_fits_body)
         {
             // place: 전체 배치
             st.current_items.push(PageItem::FullParagraph {
@@ -17803,6 +17817,58 @@ mod tests {
 
         assert_eq!(result.pages.len(), 1);
         assert_eq!(result.pages[0].column_contents[0].items.len(), 2);
+    }
+
+    #[test]
+    fn single_hwpx_line_without_saved_metrics_fits_before_body_bottom() {
+        let engine = TypesetEngine::with_default_dpi();
+        let styles = ResolvedStyleSet::default();
+        let layout = PageLayoutInfo::from_page_def(
+            &a4_page_def(),
+            &ColumnDef::default(),
+            DEFAULT_DPI,
+        );
+        let paras = [
+            Paragraph::default(),
+            Paragraph {
+                text: "visible line".to_string(),
+                line_segs: vec![LineSeg {
+                    tag: 0x80000000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        for (hwpx, remaining, footnote, spacing_after, stays) in [
+            (true, 15.77, 0.0, 0.0, true),
+            (true, 12.77, 0.0, 0.0, false),
+            (true, 15.77, 4.0, 0.0, false),
+            (true, 15.77, 0.0, 1.0, false),
+            (false, 15.77, 0.0, 0.0, false),
+        ] {
+            let fmt = FormattedParagraph {
+                total_height: 21.33 + spacing_after,
+                line_heights: vec![13.33],
+                line_spacings: vec![8.0],
+                spacing_before: 0.0,
+                spacing_after,
+                height_for_fit: 13.33 + spacing_after,
+            };
+            let mut state =
+                TypesetState::new(layout.clone(), 1, 0, 0.0, 0.0, 0.0, ColumnType::Normal);
+            state.is_hwpx_source = hwpx;
+            state.current_items.push(PageItem::FullParagraph { para_index: 0 });
+            state.current_height = layout.available_body_height() - remaining;
+            state.current_footnote_height = footnote;
+
+            engine.typeset_paragraph(&mut state, 1, &paras[1], &fmt, &paras, &styles, true);
+
+            assert_eq!(
+                state.pages.is_empty(),
+                stays,
+                "hwpx={hwpx}, remaining={remaining}, footnote={footnote}, spacing_after={spacing_after}"
+            );
+        }
     }
 
     #[test]
