@@ -11857,6 +11857,29 @@ impl TypesetEngine {
             return;
         }
 
+        // A blank line immediately before a hard page break belongs to the preceding page.
+        // The early #967 guard measures the stored line alone. Paragraph spacing can still
+        // make that line fail the full fit above, even when its stored line would fit.
+        if st.col_count == 1
+            && forced_page_break_line.is_none()
+            && fmt.line_heights.len() == 1
+            && para.text.is_empty()
+            && para.controls.is_empty()
+            && !st.current_items.is_empty()
+            && paragraphs.get(para_idx + 1).is_some_and(|next| {
+                matches!(
+                    next.column_type,
+                    ColumnBreakType::Page | ColumnBreakType::Section
+                )
+            })
+        {
+            st.hidden_empty_paras.insert(para_idx);
+            st.current_items.push(PageItem::FullParagraph {
+                para_index: para_idx,
+            });
+            return;
+        }
+
         // [Task #409 v3] atomic TAC top-fit:
         // 단일 라인 + TAC Picture/Shape (분할 불가능) 항목은 시작점이 본문 안이면
         // 현재 페이지에 배치하고 하단 일부는 하단 여백 (15mm) 으로 흘림 허용.
@@ -18121,6 +18144,70 @@ mod tests {
             result.pages[1].column_contents[0].items.as_slice(),
             [PageItem::FullParagraph { para_index: 2 }]
         ));
+    }
+
+    #[test]
+    fn page_bottom_empty_line_before_hard_break_does_not_create_blank_page() {
+        let engine = TypesetEngine::with_default_dpi();
+        let styles = ResolvedStyleSet::default();
+        let layout = PageLayoutInfo::from_page_def(
+            &a4_page_def(),
+            &ColumnDef::default(),
+            DEFAULT_DPI,
+        );
+        let formatted = FormattedParagraph {
+            total_height: 33.87,
+            line_heights: vec![14.67],
+            line_spacings: vec![5.87],
+            spacing_before: 13.33,
+            spacing_after: 0.0,
+            height_for_fit: 28.0,
+        };
+        for (body, next_break, remaining, hidden) in [
+            ("", ColumnBreakType::Page, 24.4, true),
+            ("", ColumnBreakType::Section, 24.4, true),
+            ("visible", ColumnBreakType::Page, 24.4, false),
+            ("", ColumnBreakType::None, 24.4, false),
+            ("", ColumnBreakType::Page, 40.0, false),
+        ] {
+            let paragraphs = [
+                Paragraph::default(),
+                Paragraph {
+                    text: body.to_string(),
+                    ..Default::default()
+                },
+                Paragraph {
+                    text: "next paragraph".to_string(),
+                    column_type: next_break,
+                    ..Default::default()
+                },
+            ];
+            let mut state =
+                TypesetState::new(layout.clone(), 1, 0, 0.0, 0.0, 0.0, ColumnType::Normal);
+            state.current_items.push(PageItem::FullParagraph { para_index: 0 });
+            state.current_height = layout.available_body_height() - remaining;
+            let initial_height = state.current_height;
+
+            engine.typeset_paragraph(
+                &mut state,
+                1,
+                &paragraphs[1],
+                &formatted,
+                &paragraphs,
+                &styles,
+                false,
+            );
+
+            assert_eq!(state.hidden_empty_paras.contains(&1), hidden);
+            if hidden {
+                assert_eq!(state.current_height, initial_height);
+                assert!(state.pages.is_empty());
+                assert!(matches!(
+                    state.current_items.last(),
+                    Some(PageItem::FullParagraph { para_index: 1 })
+                ));
+            }
+        }
     }
 
     #[test]
