@@ -1741,6 +1741,10 @@ impl LayoutEngine {
                 None
             };
             let any_block_cut = start_cut_is_block || end_cut_is_block;
+            let preserve_uncut_rows = start_block.is_some_and(|(s, e)| {
+                e - s > crate::renderer::height_measurer::BLOCK_UNIT_MAX_ROWS
+                    && crate::renderer::float_placement::has_saved_in_front_repeat_table_geometry(table)
+            });
             for r in rows_to_set {
                 if r >= row_count {
                     continue;
@@ -1763,6 +1767,11 @@ impl LayoutEngine {
                 } else {
                     &[]
                 };
+                if preserve_uncut_rows && !in_start && !in_end
+                    && per_row_su.is_empty() && per_row_eu.is_empty()
+                {
+                    continue;
+                }
                 // 라우팅: 블록 컷에 물린 행(in_start/in_end)과, 블록 조각의 컷 무관
                 // 행(종전 is_block_split 경로 보존)은 블록 경로. per-row 컷이 걸린
                 // 행(혼합 조각의 반대 측)은 per-row 경로.
@@ -1826,6 +1835,11 @@ impl LayoutEngine {
                     // 기반이어야 하고, rowspan 가시분은 아래 블록-합 보정이 채운다
                     // (교육부 r3: rs=1 셀 2개 전체 소비 17.1px 인데 선언 max 로
                     // 2107.1 유지 → 셀 bbox 2354.6 → valign 이 페이지 밖으로).
+                    // 저장 높이로 나눈 표에서 온전한 후속 행에는 기존 행 높이가
+                    // 여전히 적용된다. 실제로 잘린 행만 남은 셀 내용으로 측정한다.
+                    if preserve_uncut_rows && !has_row_cut {
+                        continue;
+                    }
                     let h = if !has_visible_range {
                         0.0
                     } else if has_row_cut || in_start || in_end {
