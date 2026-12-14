@@ -7296,10 +7296,16 @@ impl LayoutEngine {
                     Control::Table(t)
                         if !t.common.treat_as_char
                             && is_para_topbottom_float(&t.common)
-                            && matches!(
+                            && (matches!(
                                 t.page_break,
                                 crate::model::table::TablePageBreak::RowBreak
+                            ) || (matches!(
+                                t.page_break,
+                                crate::model::table::TablePageBreak::CellBreak
                             )
+                                && para.controls.len() == 1
+                                && para.char_offsets.first().is_some_and(|offset| *offset >= 8)
+                                && para.control_text_positions().first() == Some(&0)))
                             && para_has_non_whitespace_text(para) =>
                     {
                         Some(t.row_count as usize)
