@@ -3847,7 +3847,9 @@ impl DocumentCore {
                     wrap_around_paras: Vec::new(),
                     hidden_empty_paras: std::collections::HashSet::new(),
                     pre_emitted_host_paras: std::collections::HashSet::new(),
+                    trailing_host_text_origins: Default::default(),
                     pre_emitted_host_heights: std::collections::HashMap::new(),
+                    reanchored_table_offsets: Default::default(),
                     endnotes: Vec::new(),
                     endnote_paragraphs: Vec::new(),
                     endnote_para_sources: Vec::new(),
@@ -4041,7 +4043,9 @@ impl DocumentCore {
                 wrap_around_paras: Vec::new(),
                 hidden_empty_paras: std::collections::HashSet::new(),
                 pre_emitted_host_paras: std::collections::HashSet::new(),
+                trailing_host_text_origins: std::collections::HashMap::new(),
                 pre_emitted_host_heights: std::collections::HashMap::new(),
+                reanchored_table_offsets: std::collections::HashMap::new(),
                 endnotes: Vec::new(),
                 endnote_paragraphs: Vec::new(),
                 endnote_para_sources: Vec::new(),
@@ -6339,9 +6343,13 @@ impl DocumentCore {
             // [Task #1755] pre-emit 된 host 문단 → fragment 쪽 host 렌더 억제.
             self.layout_engine
                 .set_pre_emitted_host_paras(&pr.pre_emitted_host_paras);
+            self.layout_engine
+                .set_trailing_host_text_origins(&pr.trailing_host_text_origins);
             // [#2015] pre-emit host 높이 → layout vert_offset 이중계상 보정.
             self.layout_engine
                 .set_pre_emitted_host_heights(&pr.pre_emitted_host_heights);
+            self.layout_engine
+                .set_reanchored_table_offsets(&pr.reanchored_table_offsets);
             self.layout_engine
                 .set_endnote_para_sources(paragraphs.len(), &pr.endnote_para_sources);
             // 섹션 미주 모양의 정규화 여백 전달 → HeightCursor min-gap 및 renderer overflow 판정.
