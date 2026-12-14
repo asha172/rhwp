@@ -1595,6 +1595,51 @@ fn para_controls_only_tac_topbottom_objects(para: &Paragraph) -> bool {
         })
 }
 
+/// A saved paragraph-relative picture may keep its old anchor line while the
+/// next text line starts below the picture on the next page.
+pub(super) fn saved_topbottom_picture_height_at_page_start(
+    para: &Paragraph,
+    next_para: &Paragraph,
+    body_height: i32,
+) -> Option<i32> {
+    use crate::model::shape::VertAlign;
+
+    let [Control::Picture(picture)] = para.controls.as_slice() else {
+        return None;
+    };
+    let [anchor] = para.line_segs.as_slice() else {
+        return None;
+    };
+    let common = &picture.common;
+    let [next_line] = next_para.line_segs.as_slice() else {
+        return None;
+    };
+    let height = common.height as i32;
+    let offset = common.vertical_offset as i32;
+    let lowest_point = offset.saturating_add(height);
+    if para_has_visible_text(para)
+        || para_has_visible_text(next_para)
+        || !next_para.controls.is_empty()
+        || !is_para_topbottom_float(common)
+        || picture.caption.is_some()
+        || !common.flow_with_text
+        || common.allow_overlap
+        || common.vert_align != VertAlign::Top
+        || offset < 0
+        || common.margin.top != 0
+        || common.margin.bottom != 0
+        || height <= 0
+        || lowest_point > body_height
+        || anchor.vertical_pos <= next_line.vertical_pos
+        || anchor.vertical_pos.saturating_add(anchor.line_height) > body_height
+        || anchor.vertical_pos.saturating_add(lowest_point) <= body_height
+        || next_line.vertical_pos != height
+    {
+        return None;
+    }
+    Some(height)
+}
+
 fn paragraph_saved_vpos_reset_starts_new_page_after(
     current_para: &Paragraph,
     next_para: &Paragraph,
@@ -3330,6 +3375,27 @@ impl TypesetEngine {
             // 빈 셋(reflow hint 없음)이면 무동작 → 기존 출력 불변.
             if force_break_before.contains(&para_idx) && !st.current_items.is_empty() {
                 st.force_new_page();
+            }
+
+            if st.col_count <= 1 && !st.current_items.is_empty() {
+                let body_height =
+                    crate::renderer::px_to_hwpunit(st.layout.body_area.height, self.dpi);
+                if let Some(height) = paragraphs.get(para_idx + 1).and_then(|next| {
+                    saved_topbottom_picture_height_at_page_start(para, next, body_height)
+                }) {
+                    let picture_height = hwpunit_to_px(height, self.dpi);
+                    if st.current_height + picture_height > st.available_height() + 0.5 {
+                        // The saved anchor line belongs to the old page. Only the
+                        // picture occupies space at the start of the new one.
+                        st.force_new_page();
+                        st.current_items.push(PageItem::Shape {
+                            para_index: para_idx,
+                            control_index: 0,
+                        });
+                        st.current_height = picture_height;
+                        continue;
+                    }
+                }
             }
 
             if para_is_pre_paper_page_square_table_scaffold(para_idx, paragraphs)
@@ -17778,6 +17844,77 @@ mod tests {
         );
 
         assert_pagination_match(&old_result, &new_result, "page_overflow");
+    }
+
+    #[test]
+    fn saved_picture_starts_next_page_only_when_following_position_matches_height() {
+        use crate::model::image::Picture;
+        use crate::model::shape::{CommonObjAttr, TextWrap, VertAlign, VertRelTo};
+
+        let engine = TypesetEngine::with_default_dpi();
+        let page_def = a4_page_def();
+        let col_def = ColumnDef::default();
+        let styles = ResolvedStyleSet::default();
+        let body = PageLayoutInfo::from_page_def(&page_def, &col_def, DEFAULT_DPI);
+        let body_height = crate::renderer::px_to_hwpunit(body.body_area.height, DEFAULT_DPI);
+        let picture_height = 18_000;
+        let mut lead = make_paragraph_with_height(body_height - 4_000);
+        lead.text = "lead".to_string();
+        let mut host = para_at_vpos(body_height - 3_000);
+        host.controls.push(Control::Picture(Box::new(Picture {
+            common: CommonObjAttr {
+                height: picture_height,
+                width: 24_000,
+                vertical_offset: 500,
+                flow_with_text: true,
+                text_wrap: TextWrap::TopAndBottom,
+                vert_rel_to: VertRelTo::Para,
+                vert_align: VertAlign::Top,
+                ..Default::default()
+            },
+            ..Default::default()
+        })));
+        let mut following_text = para_at_vpos(picture_height as i32 + 2_500);
+        following_text.text = "following".to_string();
+
+        for matches_height in [true, false] {
+            let following_blank = para_at_vpos(picture_height as i32 + i32::from(!matches_height));
+            let paragraphs = [
+                lead.clone(),
+                host.clone(),
+                following_blank,
+                following_text.clone(),
+            ];
+            let pagination = engine.typeset_section(
+                &paragraphs,
+                &[],
+                &styles,
+                &page_def,
+                &col_def,
+                0,
+                &[],
+                false,
+                &std::collections::HashSet::new(),
+            );
+            let shape_page = pagination
+                .pages
+                .iter()
+                .position(|page| {
+                    page.column_contents.iter().any(|col| {
+                        col.items.iter().any(|item| {
+                            matches!(item, PageItem::Shape { para_index: 1, control_index: 0 })
+                        })
+                    })
+                })
+                .unwrap();
+            assert_eq!(shape_page, usize::from(matches_height));
+            if matches_height {
+                assert!(matches!(
+                    pagination.pages[shape_page].column_contents[0].items.first(),
+                    Some(PageItem::Shape { para_index: 1, control_index: 0 })
+                ));
+            }
+        }
     }
 
     #[test]

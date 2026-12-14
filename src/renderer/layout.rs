@@ -8154,6 +8154,30 @@ impl LayoutEngine {
                             } else {
                                 para_base_y
                             };
+                            // A deferred saved anchor starts with a standalone
+                            // picture, so the old paragraph offset is not applied.
+                            let deferred_blank = paragraphs.get(para_index + 1).filter(|next| {
+                                control_index == 0
+                                    && (pic_y - col_area.y).abs() < 0.5
+                                    && page_content.column_contents.len() == 1
+                                    && matches!(
+                                        page_content.column_contents[0].items.first(),
+                                        Some(PageItem::Shape {
+                                            para_index: first_para,
+                                            control_index: 0,
+                                        }) if *first_para == para_index
+                                    )
+                                    && super::typeset::saved_topbottom_picture_height_at_page_start(
+                                        para,
+                                        next,
+                                        px_to_hwpunit(layout.body_area.height, self.dpi),
+                                    ).is_some()
+                            });
+                            let pic_y = if deferred_blank.is_some() {
+                                col_area.y - hwpunit_to_px(pic.common.vertical_offset as i32, self.dpi)
+                            } else {
+                                pic_y
+                            };
                             let pic_container = LayoutRect {
                                 x: col_area.x,
                                 y: pic_y,
@@ -8257,7 +8281,15 @@ impl LayoutEngine {
                             // 그림 다음에 paragraph 의 line baseline 1줄(line_height + line_spacing)
                             // 을 추가 진행하나 rhwp 기본 layout 은 image_height 만 진행하여
                             // cluster 거리가 1 line 부족 (pr-149.hwp 18864 HU vs 17280 HU 결함).
-                            if matches!(
+                            if let Some(blank) = deferred_blank {
+                                // Its stored vpos is the picture bottom. The blank's
+                                // paragraph style would put space before that position
+                                // a second time when the next item renders.
+                                let blank_before = styles.para_styles
+                                    .get(blank.para_shape_id as usize)
+                                    .map_or(0.0, |style| style.spacing_before.max(0.0));
+                                result_y -= blank_before;
+                            } else if matches!(
                                 pic.common.text_wrap,
                                 crate::model::shape::TextWrap::TopAndBottom
                             ) && matches!(
