@@ -21,6 +21,18 @@ pub(crate) fn is_para_topbottom_float(common: &CommonObjAttr) -> bool {
         && matches!(common.vert_rel_to, VertRelTo::Para)
 }
 
+/// The only object precedes the host text in the saved character stream and
+/// takes its own vertical band. A split leading table must finish before that text.
+pub(crate) fn is_leading_cellbreak_table(para: &Paragraph, table: &Table) -> bool {
+    table.page_break == TablePageBreak::CellBreak
+        && is_para_topbottom_float(&table.common)
+        && !table.common.allow_overlap
+        && table.caption.is_none()
+        && para.controls.len() == 1
+        && para.char_offsets.first().is_some_and(|&offset| offset >= 8)
+        && para.control_text_positions().first() == Some(&0)
+}
+
 /// Stored host-line evidence for the narrow native-HWP RowBreak flow contract (#2439).
 ///
 /// The returned value is the non-synthetic stored line advance in HWPUNIT.  Callers may combine
