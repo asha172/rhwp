@@ -49,6 +49,38 @@ pub fn is_tac_table_inline(
     false
 }
 
+/// 한 줄을 독점하는 선행 표 뒤의 본문이 저장 배치상 새 쪽에서 시작한다.
+///
+/// 표 높이가 첫 줄의 높이와 일치하고, 첫 본문 문자가 다음 줄에서 바로
+/// 시작하는 저장 경계만 신뢰한다. 표 폭 추정 때문에 이 표를 본문과 같은
+/// 줄로 합치면 후행 제목과 다음 표가 본문 밖으로 밀린다.
+pub(crate) fn leading_tac_table_has_saved_page_break_after(table: &Table, para: &Paragraph) -> bool {
+    use crate::model::paragraph::LineSeg;
+
+    let [Control::Table(leading)] = para.controls.as_slice() else {
+        return false;
+    };
+    let [first, next, ..] = para.line_segs.as_slice() else {
+        return false;
+    };
+    let table_line_height = table.common.height as i64
+        + table.outer_margin_top as i64
+        + table.outer_margin_bottom as i64;
+    std::ptr::eq(leading.as_ref(), table)
+        && table.common.treat_as_char
+        && matches!(table.common.text_wrap, TextWrap::TopAndBottom)
+        && matches!(table.common.vert_rel_to, VertRelTo::Para)
+        && table_line_height >= 30_000
+        && (first.tag | next.tag) & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+        && first.text_start == 0
+        && first.vertical_pos >= 0
+        && (i64::from(first.line_height) - table_line_height).abs() <= 75
+        && next.text_start > first.text_start
+        && next.vertical_pos == 0
+        && para.char_offsets.first().copied() == Some(next.text_start)
+        && para.text.chars().any(|ch| ch.is_alphanumeric())
+}
+
 /// treat_as_char 표가 문단 문맥에서 인라인인지 판별
 ///
 /// 앵커 양쪽에 실제 텍스트(Letter/Number 가시 글자)가 있으면 텍스트 순서를
@@ -56,6 +88,9 @@ pub fn is_tac_table_inline(
 /// 따른다. HWP TAC 필러(U+F081C 등 PUA)·공백·오브젝트마커만 있는 문단
 /// (예: 복학원서.hwp pi=16)은 실제 텍스트가 아니므로 여기서 제외된다.
 pub fn is_tac_table_inline_in_para(table: &Table, seg_width: i32, para: &Paragraph) -> bool {
+    if leading_tac_table_has_saved_page_break_after(table, para) {
+        return false;
+    }
     let chars: Vec<char> = para.text.chars().collect();
     let control_positions = para.control_text_positions();
     let has_middle_anchor = para

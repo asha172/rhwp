@@ -1361,6 +1361,7 @@ pub struct LayoutEngine {
     pre_emitted_host_paras: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// [#2015] pre-emit 한 host 텍스트 높이(px) — vert_offset 이중계상 보정용.
     pre_emitted_host_heights: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
+    reanchored_table_offsets: std::cell::RefCell<std::collections::HashMap<(usize, usize), f64>>,
     /// 렌더용 가상 미주 문단 시작 인덱스
     endnote_para_base: std::cell::Cell<usize>,
     /// 가상 미주 문단별 원본 위치
@@ -1472,6 +1473,7 @@ impl LayoutEngine {
             hidden_empty_paras: std::cell::RefCell::new(std::collections::HashSet::new()),
             pre_emitted_host_paras: std::cell::RefCell::new(std::collections::HashSet::new()),
             pre_emitted_host_heights: std::cell::RefCell::new(std::collections::HashMap::new()),
+            reanchored_table_offsets: Default::default(),
             endnote_para_base: std::cell::Cell::new(usize::MAX),
             endnote_para_sources: std::cell::RefCell::new(Vec::new()),
             endnote_between_notes_hu: std::cell::Cell::new(0),
@@ -1686,6 +1688,13 @@ impl LayoutEngine {
     /// [#2015] pre-emit 된 host 텍스트 높이 맵 설정 (vert_offset 이중계상 보정용)
     pub fn set_pre_emitted_host_heights(&self, heights: &std::collections::HashMap<usize, f64>) {
         *self.pre_emitted_host_heights.borrow_mut() = heights.clone();
+    }
+
+    pub fn set_reanchored_table_offsets(
+        &self,
+        offsets: &std::collections::HashMap<(usize, usize), f64>,
+    ) {
+        self.reanchored_table_offsets.borrow_mut().clone_from(offsets);
     }
 
     /// 렌더용 가상 미주 문단과 원본 Endnote 내부 문단의 매핑을 설정한다.
@@ -6373,8 +6382,14 @@ impl LayoutEngine {
                         .with_host_margins(effective_margin, margin_right);
                     let (x_start, x_end) =
                         horizontal_range(&t.common, width_px, placement_ctx, self.dpi);
-                    let v_offset_px =
-                        hwpunit_to_px(signed_hwpunit(t.common.vertical_offset), self.dpi);
+                    let v_offset_px = self
+                        .reanchored_table_offsets
+                        .borrow()
+                        .get(&(para_index, control_index))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            hwpunit_to_px(signed_hwpunit(t.common.vertical_offset), self.dpi)
+                        });
                     let raw_top = (para_y_for_table + v_offset_px).max(para_y_for_table);
                     let lane_top = para_float_lanes
                         .entry(para_index)
