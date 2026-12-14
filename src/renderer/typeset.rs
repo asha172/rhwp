@@ -16,8 +16,8 @@ use crate::model::paragraph::{ColumnBreakType, LineSeg, Paragraph};
 use crate::model::shape::CaptionDirection;
 use crate::renderer::composer::ComposedParagraph;
 use crate::renderer::float_placement::{
-    horizontal_range, is_page_bottom_fixed_float, is_para_topbottom_float, signed_hwpunit,
-    FloatLaneSet, FloatPlacementContext,
+    horizontal_range, is_leading_cellbreak_table, is_page_bottom_fixed_float,
+    is_para_topbottom_float, signed_hwpunit, FloatLaneSet, FloatPlacementContext,
 };
 use crate::renderer::height_cursor::HeightCursor;
 use crate::renderer::height_measurer::{
@@ -457,6 +457,8 @@ struct TypesetState {
     /// [Task #1755] 이월 전 쪽에 host 텍스트 줄을 PartialParagraph 로 pre-emit 한 문단 —
     /// layout 의 마지막 fragment 뒤 host 렌더 억제 신호(PaginationResult 로 전달).
     pre_emitted_host_paras: std::collections::HashSet<usize>,
+    /// Verified column-relative flow origin of text after a split host table.
+    trailing_host_text_origins: std::collections::HashMap<usize, f64>,
     /// [#2015] pre-emit 한 host 텍스트의 실제 높이(px). vert_offset(para_start 기준)를
     /// current_height(=para_start+host_h) 기준으로 환산할 때 감액분으로 쓴다. typeset 예산과
     /// layout(table_partial.rs) 배치가 동일 감액을 적용해 정합한다.
@@ -1867,6 +1869,7 @@ impl TypesetState {
             deferred_table_controls: Vec::new(),
             prefilled_paras: std::collections::HashSet::new(),
             pre_emitted_host_paras: std::collections::HashSet::new(),
+            trailing_host_text_origins: std::collections::HashMap::new(),
             pre_emitted_host_heights: std::collections::HashMap::new(),
             skip_safety_margin_once: false,
             skip_footnote_margin_once: false,
@@ -4516,6 +4519,7 @@ impl TypesetEngine {
             wrap_around_paras: Vec::new(),
             hidden_empty_paras: st.hidden_empty_paras,
             pre_emitted_host_paras: st.pre_emitted_host_paras,
+            trailing_host_text_origins: st.trailing_host_text_origins,
             pre_emitted_host_heights: st.pre_emitted_host_heights,
             endnotes: st.endnotes,
             endnote_paragraphs: st.endnote_paragraphs,
@@ -16083,6 +16087,32 @@ impl TypesetEngine {
             self.pre_emit_visible_rowbreak_host_text(st, para_idx, para, composed_all, styles);
         }
 
+        // The host text of a leading CellBreak table follows its last fragment.
+        // Limit this path to a single trailing text line, with no table footnotes to re-anchor.
+        let trailing_host_line = if is_leading_cellbreak_table(para, table)
+            && ft.table_footnote_count == 0
+        {
+            composed_all.get(para_idx).and_then(|comp| {
+                let last = comp.lines.len().checked_sub(1)?;
+                let mut text_lines = comp.lines.iter().enumerate().filter_map(|(index, line)| {
+                    line.runs
+                        .iter()
+                        .any(|run| {
+                            run.text.chars().any(|ch| {
+                                !ch.is_control() && !ch.is_whitespace() && ch != '\u{FFFC}'
+                            })
+                        })
+                        .then_some(index)
+                });
+                (text_lines.next() == Some(last)
+                    && text_lines.next().is_none()
+                    && last < fmt.line_heights.len())
+                .then_some(last)
+            })
+        } else {
+            None
+        };
+
         // 행 단위 + 인트라-로우 분할 루프 (기존 Paginator split_table_rows 동일)
         let mut cursor_row: usize = 0;
         let mut is_continuation = false;
@@ -16514,8 +16544,13 @@ impl TypesetEngine {
                     });
                     // 마지막 fragment: spacing_after만 포함 (Paginator engine.rs:1051 동일)
                     // host_line_spacing과 outer_bottom은 포함하지 않음
-                    st.current_height +=
-                        partial_height + bottom_caption_extra + ft.host_spacing.spacing_after_only;
+                    let spacing_after = if trailing_host_line.is_some() {
+                        // The explicit text line consumes paragraph spacing after it.
+                        0.0
+                    } else {
+                        ft.host_spacing.spacing_after_only
+                    };
+                    st.current_height += partial_height + bottom_caption_extra + spacing_after;
                 }
                 break;
             }
@@ -16553,6 +16588,44 @@ impl TypesetEngine {
                 start_cut_is_block = false;
             }
             is_continuation = true;
+        }
+
+        if let (true, Some(line)) = (is_continuation, trailing_host_line) {
+            let before = if line == 0 && !st.current_items.is_empty() {
+                fmt.spacing_before
+            } else {
+                0.0
+            };
+            let text_advance = fmt.line_advance(line) + fmt.spacing_after;
+            let natural_top = st.current_height + before;
+            // The saved line is positioned on the last table page, not the first.
+            // Recover the gap only for a real, in-bounds position after the table.
+            let stored_top = para
+                .line_segs
+                .get(line)
+                .filter(|seg| !is_synthetic_line_seg(seg))
+                .map(|seg| hwpunit_to_px(seg.vertical_pos, self.dpi))
+                .filter(|top| {
+                    !st.current_items.is_empty()
+                        && *top > natural_top
+                        && *top + text_advance <= st.available_height()
+                });
+            let text_top = stored_top.unwrap_or(natural_top);
+            let starts_new_column =
+                !st.current_items.is_empty() && text_top + text_advance > st.available_height();
+            if starts_new_column {
+                st.advance_column_or_new_page();
+            } else if stored_top.is_some() {
+                st.trailing_host_text_origins
+                    .insert(para_idx, text_top - before);
+            }
+            st.current_items.push(PageItem::PartialParagraph {
+                para_index: para_idx,
+                start_line: line,
+                end_line: line + 1,
+            });
+            st.current_height = if starts_new_column { 0.0 } else { text_top } + text_advance;
+            st.pre_emitted_host_paras.insert(para_idx);
         }
     }
 
@@ -17463,6 +17536,126 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_leading_cellbreak_table_keeps_host_text_after_its_last_fragment() {
+        use crate::model::shape::{CommonObjAttr, TextWrap, VertRelTo};
+        use crate::model::table::{Cell, Table, TablePageBreak};
+        use crate::renderer::composer::compose_paragraph;
+
+        const ROW_HEIGHT: u32 = 40_000;
+        const STORED_TEXT_TOP: i32 = 58_000;
+        let mut table = Table {
+            row_count: 3,
+            col_count: 1,
+            page_break: TablePageBreak::CellBreak,
+            common: CommonObjAttr {
+                width: 30_000,
+                height: 3 * ROW_HEIGHT,
+                text_wrap: TextWrap::TopAndBottom,
+                vert_rel_to: VertRelTo::Para,
+                ..Default::default()
+            },
+            cells: (0..3)
+                .map(|row| Cell {
+                    col_span: 1,
+                    row_span: 1,
+                    row,
+                    width: 30_000,
+                    height: ROW_HEIGHT,
+                    paragraphs: vec![Paragraph {
+                        text: format!("Row {}", row + 1),
+                        ..make_paragraph_with_height(1_200)
+                    }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        table.rebuild_grid();
+
+        let note = "Text after table";
+        let host = Paragraph {
+            text: note.into(),
+            char_offsets: (8..8 + note.len() as u32).collect(),
+            controls: vec![Control::Table(Box::new(table))],
+            line_segs: vec![LineSeg {
+                vertical_pos: STORED_TEXT_TOP,
+                line_height: 1_200,
+                text_height: 1_000,
+                baseline_distance: 900,
+                segment_width: 42_520,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let following = Paragraph {
+            text: "Following paragraph".into(),
+            ..make_paragraph_with_height(1_200)
+        };
+        let paras = [host, following];
+        let composed: Vec<_> = paras.iter().map(compose_paragraph).collect();
+        let styles = ResolvedStyleSet::default();
+        let measured =
+            HeightMeasurer::new(DEFAULT_DPI).measure_section(&paras, &composed, &styles, None);
+        let result = TypesetEngine::with_default_dpi().typeset_section(
+            &paras,
+            &composed,
+            &styles,
+            &a4_page_def(),
+            &ColumnDef::default(),
+            0,
+            &measured.tables,
+            false,
+            &std::collections::HashSet::new(),
+        );
+
+        let items: Vec<_> = result
+            .pages
+            .iter()
+            .flat_map(|page| {
+                page.column_contents.iter().flat_map(move |column| {
+                    column.items.iter().map(move |item| (page.page_index, item))
+                })
+            })
+            .collect();
+        let table_positions: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, item))| matches!(item, PageItem::PartialTable { para_index: 0, .. }))
+            .map(|(index, (page, _))| (index, *page))
+            .collect();
+        let notes: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, item))| {
+                matches!(
+                    item,
+                    PageItem::PartialParagraph {
+                        para_index: 0,
+                        start_line: 0,
+                        end_line: 1,
+                    }
+                )
+            })
+            .map(|(index, (page, _))| (index, *page))
+            .collect();
+        assert!(
+            table_positions.len() >= 2,
+            "expected a split table: {items:?}"
+        );
+        let (last_index, last_page) = *table_positions.last().unwrap();
+        assert_eq!(notes, [(last_index + 1, last_page)], "{items:?}");
+        assert!(result.pre_emitted_host_paras.contains(&0));
+        assert_eq!(
+            result.trailing_host_text_origins.get(&0),
+            Some(&hwpunit_to_px(STORED_TEXT_TOP, DEFAULT_DPI))
+        );
+        assert!(matches!(
+            items.get(last_index + 2),
+            Some((_, PageItem::FullParagraph { para_index: 1 }))
+        ));
     }
 
     fn para_at_vpos(vpos: i32) -> Paragraph {

@@ -5,7 +5,8 @@
 
 use super::composer::{compose_paragraph, effective_text_for_metrics, ComposedParagraph};
 use super::float_placement::{
-    horizontal_range, is_para_topbottom_float, signed_hwpunit, FloatLaneSet, FloatPlacementContext,
+    horizontal_range, is_leading_cellbreak_table, is_para_topbottom_float, signed_hwpunit,
+    FloatLaneSet, FloatPlacementContext,
 };
 use super::font_metrics_data;
 use super::height_cursor::HeightCursor;
@@ -1356,9 +1357,9 @@ pub struct LayoutEngine {
     last_item_endnote_equation_tail_line_box: std::cell::Cell<bool>,
     /// 빈 줄 감추기로 높이 0 처리된 문단 인덱스 집합
     hidden_empty_paras: std::cell::RefCell<std::collections::HashSet<usize>>,
-    /// [Task #1755] 지연 이월 표의 host 텍스트 줄이 typeset 에서 이월 전 쪽에
-    /// PartialParagraph 로 pre-emit 된 문단 집합 — 마지막 fragment 뒤 host 렌더 억제.
+    /// Host text already represented by a PartialParagraph. Skip the fragment-local text.
     pre_emitted_host_paras: std::cell::RefCell<std::collections::HashSet<usize>>,
+    trailing_host_text_origins: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
     /// [#2015] pre-emit 한 host 텍스트 높이(px) — vert_offset 이중계상 보정용.
     pre_emitted_host_heights: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
     /// 렌더용 가상 미주 문단 시작 인덱스
@@ -1471,6 +1472,7 @@ impl LayoutEngine {
             last_item_endnote_equation_tail_line_box: std::cell::Cell::new(false),
             hidden_empty_paras: std::cell::RefCell::new(std::collections::HashSet::new()),
             pre_emitted_host_paras: std::cell::RefCell::new(std::collections::HashSet::new()),
+            trailing_host_text_origins: std::cell::RefCell::new(std::collections::HashMap::new()),
             pre_emitted_host_heights: std::cell::RefCell::new(std::collections::HashMap::new()),
             endnote_para_base: std::cell::Cell::new(usize::MAX),
             endnote_para_sources: std::cell::RefCell::new(Vec::new()),
@@ -1681,6 +1683,12 @@ impl LayoutEngine {
     /// [Task #1755] 이월 전 쪽에 host 텍스트가 pre-emit 된 문단 집합 설정
     pub fn set_pre_emitted_host_paras(&self, paras: &std::collections::HashSet<usize>) {
         *self.pre_emitted_host_paras.borrow_mut() = paras.clone();
+    }
+
+    pub fn set_trailing_host_text_origins(&self, origins: &std::collections::HashMap<usize, f64>) {
+        self.trailing_host_text_origins
+            .borrow_mut()
+            .clone_from(origins);
     }
 
     /// [#2015] pre-emit 된 host 텍스트 높이 맵 설정 (vert_offset 이중계상 보정용)
@@ -5893,6 +5901,11 @@ impl LayoutEngine {
                     } else {
                         y_offset
                     };
+                    let pp_y_in = self
+                        .trailing_host_text_origins
+                        .borrow()
+                        .get(para_index)
+                        .map_or(pp_y_in, |origin| pp_y_in.max(col_area.y + origin));
                     let pp_y_out = self.layout_partial_paragraph(
                         tree,
                         col_node,
@@ -7307,9 +7320,14 @@ impl LayoutEngine {
                     _ => None,
                 })
         });
-        // [Task #1755] typeset 이 host 텍스트 줄을 이월 전 쪽에 PartialParagraph 로
-        // pre-emit 한 문단은 fragment 쪽 host 렌더(첫 부분/마지막 뒤 모두)를 억제한다.
+        // A host text line already represented by PartialParagraph has its own place
+        // in the flow, either before the table or after all of its fragments.
         let host_pre_emitted = self.pre_emitted_host_paras.borrow().contains(&para_index);
+        let host_placed_after = host_pre_emitted
+            && paragraphs.get(para_index).is_some_and(|para| {
+                matches!(para.controls.get(control_index), Some(Control::Table(table))
+                    if is_leading_cellbreak_table(para, table))
+            });
         let render_deferred_rowbreak_host_text_after = !host_pre_emitted
             && defer_visible_rowbreak_host_text.is_some_and(|row_count| {
                 is_continuation && end_cut.is_empty() && end_row >= row_count
@@ -7500,10 +7518,8 @@ impl LayoutEngine {
                     if outer_margin_bottom_px > 0.0 {
                         y_offset += outer_margin_bottom_px;
                     }
-                } else {
-                    if para_style.spacing_after > 0.0 {
-                        y_offset += para_style.spacing_after;
-                    }
+                } else if !host_placed_after && para_style.spacing_after > 0.0 {
+                    y_offset += para_style.spacing_after;
                 }
             }
         }

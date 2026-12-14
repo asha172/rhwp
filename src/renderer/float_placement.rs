@@ -1,6 +1,8 @@
 //! Flow reservation helpers for non-inline floating objects.
 
+use crate::model::paragraph::Paragraph;
 use crate::model::shape::{CommonObjAttr, HorzAlign, HorzRelTo, TextWrap, VertAlign, VertRelTo};
+use crate::model::table::{Table, TablePageBreak};
 use crate::model::HwpUnit;
 
 use super::hwpunit_to_px;
@@ -16,6 +18,17 @@ pub(crate) fn is_para_topbottom_float(common: &CommonObjAttr) -> bool {
     !common.treat_as_char
         && matches!(common.text_wrap, TextWrap::TopAndBottom)
         && matches!(common.vert_rel_to, VertRelTo::Para)
+}
+
+/// The only object precedes the host text in the saved character stream and
+/// takes its own vertical band. A split leading table must finish before that text.
+pub(crate) fn is_leading_cellbreak_table(para: &Paragraph, table: &Table) -> bool {
+    table.page_break == TablePageBreak::CellBreak
+        && is_para_topbottom_float(&table.common)
+        && !table.common.allow_overlap
+        && table.caption.is_none()
+        && para.controls.len() == 1
+        && para.char_offsets.first().is_some_and(|&offset| offset >= 8)
 }
 
 /// [Task #1658 v3] 페이지 하단 고정(vert=쪽·valign=Bottom) 자리차지 개체 (결재/서명 틀).
