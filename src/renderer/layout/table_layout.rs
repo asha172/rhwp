@@ -1113,8 +1113,12 @@ impl LayoutEngine {
 
         // inline_x_override가 있으면 외부에서 inline 위치를 계산했으므로 x/y 기준은 유지한다.
         // 단, Top 캡션은 표 본문 위의 별도 영역이므로 표 본문 y 에 캡션 높이만큼 반영한다.
+        let reanchored = depth == 0
+            && table_meta.is_some_and(|key| self.reanchored_table_offsets.borrow().contains_key(&key));
         let table_y = if inline_x_override.is_some() {
             y_start + inline_top_caption_offset
+        } else if reanchored {
+            y_start
         } else {
             let computed_y = self.compute_table_y_position(
                 table,
