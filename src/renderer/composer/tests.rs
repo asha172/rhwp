@@ -1212,3 +1212,54 @@ fn saved_cell_continuation_requires_matching_line_positions_and_room() {
         &styles
     ));
 }
+#[test]
+fn saved_table_consumes_one_line_before_a_hard_break() {
+    let mut para = Paragraph {
+        text: "  \n".to_string(),
+        char_count: 12,
+        char_offsets: vec![0, 1, 10],
+        controls: vec![Control::Table(Box::new(crate::model::table::Table {
+            common: crate::model::shape::CommonObjAttr {
+                height: 5000,
+                treat_as_char: true,
+                ..Default::default()
+            },
+            outer_margin_top: 100,
+            outer_margin_bottom: 200,
+            ..Default::default()
+        }))],
+        line_segs: vec![
+            LineSeg {
+                vertical_pos: 2000,
+                line_height: 5300,
+                text_height: 1000,
+                line_spacing: 300,
+                ..Default::default()
+            },
+            LineSeg {
+                text_start: 11,
+                vertical_pos: 7600,
+                line_height: 1000,
+                text_height: 1000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    for (text, offsets) in [("  \n", vec![0, 1, 10]), ("\n", vec![8])] {
+        let break_end = offsets.last().unwrap() + 1;
+        para.text = text.to_string();
+        para.char_count = break_end + 1;
+        para.char_offsets = offsets;
+        para.line_segs[1].text_start = break_end;
+
+        let composed = compose_paragraph(&para);
+        assert_eq!(composed.lines.len(), 2);
+        assert_eq!(composed.lines[0].line_height, 5300);
+        assert!(composed.lines[0].has_line_break);
+        assert_eq!(composed.lines[1].line_height, 1000);
+        assert!(composed.lines[1].runs.is_empty());
+        assert_eq!(composed.inline_controls[0].line_index, 0);
+    }
+}

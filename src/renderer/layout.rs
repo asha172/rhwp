@@ -666,6 +666,83 @@ fn para_has_visible_inline_control(para: &Paragraph) -> bool {
     })
 }
 
+/// A saved blank host can start at the end of a floating table's stored
+/// extent. Keep its saved advance instead of adding a full blank line to the
+/// already advanced table cursor.
+fn saved_empty_float_host_flow_bottom(
+    items: &[PageItem],
+    paragraphs: &[Paragraph],
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<f64> {
+    let [
+        PageItem::FullParagraph { para_index: previous },
+        PageItem::Table {
+            para_index: table_host,
+            control_index: 0,
+        },
+        PageItem::PartialParagraph {
+            para_index: host,
+            start_line: 0,
+            end_line: 1,
+        },
+        PageItem::FullParagraph { para_index: following },
+    ] = items else {
+        return None;
+    };
+    if host != table_host || *previous + 1 != *host || *host + 1 != *following {
+        return None;
+    }
+    let previous = paragraphs.get(*previous)?;
+    let host = paragraphs.get(*host)?;
+    let following = paragraphs.get(*following)?;
+    let [Control::Table(table)] = host.controls.as_slice() else {
+        return None;
+    };
+    if !is_para_topbottom_float(&table.common)
+        || table.common.vertical_offset != 0
+        || para_has_non_whitespace_text(host)
+        || !previous.controls.is_empty()
+        || !following.controls.is_empty()
+    {
+        return None;
+    }
+    let [host_line] = host.line_segs.as_slice() else {
+        return None;
+    };
+    let previous_line = previous.line_segs.last()?;
+    let following_line = following.line_segs.first()?;
+    let impl_flag = crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+    if (previous_line.tag | host_line.tag | following_line.tag) & impl_flag != 0
+        || host_line.line_height <= 0
+        || host_line.line_spacing < 0
+    {
+        return None;
+    }
+    let table_origin = i64::from(previous_line.vertical_pos)
+        + i64::from(previous_line.line_height)
+        + i64::from(previous_line.line_spacing);
+    let outer_height = i64::from(table.common.height)
+        + i64::from(table.outer_margin_top)
+        + i64::from(table.outer_margin_bottom);
+    let host_bottom = i64::from(host_line.vertical_pos)
+        + i64::from(host_line.line_height)
+        + i64::from(host_line.line_spacing);
+    let host_style = styles.para_styles.get(usize::from(host.para_shape_id))?;
+    if host_style.head_type != crate::model::style::HeadType::None {
+        return None;
+    }
+    let following_style = styles.para_styles.get(usize::from(following.para_shape_id))?;
+    let spacing = host_style.spacing_after + following_style.spacing_before;
+    let spacing_hu = (spacing * 7200.0 / dpi).round() as i64;
+    if table_origin + outer_height != i64::from(host_line.vertical_pos)
+        || host_bottom + spacing_hu != i64::from(following_line.vertical_pos)
+    {
+        return None;
+    }
+    Some(hwpunit_to_px(i32::try_from(host_bottom).ok()?, dpi))
+}
+
 fn para_is_empty_topbottom_table_anchor(para: &Paragraph) -> bool {
     !para_has_visible_text(para)
         && para
@@ -5258,6 +5335,25 @@ impl LayoutEngine {
                 // 비TAC 그림만 다음 단으로 넘긴 경우, 한컴은 그림 뒤 bottom margin을
                 // 새 문항 앞 빈 줄처럼 소비하지 않는다.
                 new_y = (new_y - zero_between_shape_tail_margin_px).max(_y_in);
+            }
+            if vpos_page_base_init == Some(0)
+                && zone_layout.column_areas.len() == 1
+                && !col_content.endnote_flow
+                && item_ordinal >= 2
+            {
+                if let Some(saved_bottom) = col_content
+                    .items
+                    .get(item_ordinal - 2..=item_ordinal + 1)
+                    .and_then(|items| {
+                        saved_empty_float_host_flow_bottom(items, paragraphs, styles, self.dpi)
+                    })
+                    .map(|bottom| col_area.y + bottom)
+                {
+                    // The saved advance must still leave room for the painted table.
+                    if saved_bottom >= _y_in {
+                        new_y = new_y.min(saved_bottom);
+                    }
+                }
             }
             if _dbg_tac {
                 eprintln!(

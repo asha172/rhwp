@@ -776,11 +776,25 @@ fn issue_1692_so_sueop_hwp3_page22_relationship_box_uses_table_flow() {
         hwp3_table_bottom,
         om_bottom_px
     );
+    // Hancom 2024 PDF p22 first explanation: PyMuPDF line bbox y=253.32pt.
+    let pdf_body_y = 253.32 * 96.0 / 72.0;
     assert!(
-        (hwp3_body.1 - hwpx_body.1).abs() <= 1.0,
-        "HWP3 p22 first body y={} must match HWPX y={}",
-        hwp3_body.1,
-        hwpx_body.1
+        (hwp3_body.1 - pdf_body_y).abs() <= 1.5,
+        "HWP3 p22 first body y={} must match PDF y={pdf_body_y}",
+        hwp3_body.1
+    );
+
+    // The HWPX conversion stores its first line on the page 200 HU lower.
+    // Check that both formats reserve the same table flow after that source offset.
+    let hwpx_model = load("samples/SO-SUEOP.hwpx");
+    let hwp3_page_vpos = hwp3_model.sections[0].paragraphs[571].line_segs[0].vertical_pos;
+    let hwpx_page_vpos = hwpx_model.sections[0].paragraphs[571].line_segs[0].vertical_pos;
+    let source_offset = f64::from(hwpx_page_vpos - hwp3_page_vpos) * 96.0 / 7200.0;
+    assert!(
+        (hwpx_body.1 - hwp3_body.1 - source_offset).abs() <= 1.0,
+        "HWPX p22 first body y={} must match HWP3 y={} + stored page offset={source_offset}",
+        hwpx_body.1,
+        hwp3_body.1
     );
     let hwp3_body_text = text_concat_in_tree(&hwp3_tree, "Body");
     for expected in [

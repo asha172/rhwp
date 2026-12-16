@@ -2741,12 +2741,24 @@ impl LayoutEngine {
                             .windows(2)
                             .all(|w| w[1].vertical_pos >= w[0].vertical_pos)
                     {
-                        let base_vpos = if start_line == 0 {
-                            0
+                        if start_line == 0 {
+                            if let [line] = range {
+                                let stored_y = col_area.y
+                                    + hwpunit_to_px(line.vertical_pos, self.dpi);
+                                // When the stored host already matches absolute
+                                // body flow, reapplying its full page position
+                                // would move the line past its anchored object.
+                                if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                                    && ((stored_y - y_start).abs() <= 0.5
+                                        || (stored_y - y).abs() <= 0.5)
+                                {
+                                    return Some((line.vertical_pos, stored_y));
+                                }
+                            }
+                            Some((0, y))
                         } else {
-                            range.first().map(|seg| seg.vertical_pos).unwrap_or(0)
-                        };
-                        Some((base_vpos, y))
+                            range.first().map(|line| (line.vertical_pos, y))
+                        }
                     } else {
                         None
                     }

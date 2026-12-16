@@ -15,8 +15,8 @@ use super::utils::find_bin_data;
 use super::{CellContext, CellPathEntry, LayoutEngine};
 use crate::model::bin_data::BinDataContent;
 use crate::model::control::Control;
-use crate::model::paragraph::Paragraph;
-use crate::model::shape::CaptionDirection;
+use crate::model::paragraph::{LineSeg, Paragraph};
+use crate::model::shape::{CaptionDirection, HorzAlign, HorzRelTo};
 use crate::model::style::{Alignment, BorderLine};
 
 // 표 수평 정렬 보조 타입은 table_layout.rs에 통합됨
@@ -77,6 +77,50 @@ fn block_cut_index(
 }
 
 impl LayoutEngine {
+    fn saved_bottom_caption_fits_gap(
+        &self,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        next: Option<&Paragraph>,
+        cell_top: f64,
+        table_bottom: f64,
+        column_bottom: f64,
+    ) -> bool {
+        let Some(caption) = table.caption.as_ref() else {
+            return false;
+        };
+        let [para] = caption.paragraphs.as_slice() else {
+            return false;
+        };
+        let [line] = para.line_segs.as_slice() else {
+            return false;
+        };
+        let Some(next_line) = next.and_then(|para| para.line_segs.first()) else {
+            return false;
+        };
+        if caption.direction != CaptionDirection::Bottom
+            || table.common.horz_rel_to != HorzRelTo::Column
+            || table.common.horz_align != HorzAlign::Left
+            || para.text.trim().is_empty()
+            || !para.controls.is_empty()
+            || (line.tag | next_line.tag) & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+            || line.segment_width <= 0
+        {
+            return false;
+        }
+        // The nested grid may have been widened to its wrapper. The caption's
+        // original width is independently recorded on its own saved line.
+        let width = hwpunit_to_px(caption.max_width as i32, self.dpi);
+        let saved_width = hwpunit_to_px(line.segment_width, self.dpi);
+        let next_top = cell_top + hwpunit_to_px(next_line.vertical_pos, self.dpi);
+        let caption_bottom = table_bottom
+            + hwpunit_to_px(caption.spacing as i32, self.dpi)
+            + self.calculate_caption_height(&table.caption, styles);
+        (width - saved_width).abs() <= 0.5
+            && (next_top - caption_bottom).abs() <= 0.5
+            && caption_bottom <= column_bottom
+    }
+
     /// [#2029 추출] 부분 표의 셀 방출 루프 — 셀 geometry/배경/반복 헤더와 셀
     /// 문단 배치를 `table_node.children` 에 방출한다. 셀-간 캐리 없음(실측 muts 0,
     /// 외부 sink = table_node 단일) — 원본 무변경 이동.
@@ -105,6 +149,7 @@ impl LayoutEngine {
         row_count: usize,
         table_x: f64,
         table_y: f64,
+        column_bottom: f64,
         row_heights: &[f64],
         resolved_row_heights: &[f64],
         row_col_x: &[Vec<f64>],
@@ -1424,6 +1469,7 @@ impl LayoutEngine {
                                                 flow_height: split.flow_height,
                                                 offset_within_start: split.offset_within_start,
                                                 offset_in_grid: split.offset_in_grid,
+                                                caption_in_saved_gap: false,
                                             })
                                         } else if let Some((sr, soff, cut_er, ecap)) =
                                             nested_cut_rows
@@ -1473,6 +1519,19 @@ impl LayoutEngine {
                                             // 이 값이 곧 시프트된 격자의 마지막 y 이고,
                                             // layout_table 의 cap 이 행을 자르지 않는다.
                                             let vis_h = (end_px - row_y[sr] - soff).max(0.0);
+                                            let table_bottom = nested_y + vis_h
+                                                + hwpunit_to_px(nested_table.outer_margin_top as i32, self.dpi);
+                                            let caption_in_saved_gap = ecap.is_none()
+                                                && end_row == nrow
+                                                && (sr > 0 || soff > 0.5)
+                                                && self.saved_bottom_caption_fits_gap(
+                                                    nested_table,
+                                                    styles,
+                                                    cell.paragraphs.get(cp_idx + 1),
+                                                    text_y_start,
+                                                    table_bottom,
+                                                    column_bottom,
+                                                );
                                             Some(NestedTableSplit {
                                                 start_row: sr,
                                                 end_row,
@@ -1480,6 +1539,7 @@ impl LayoutEngine {
                                                 flow_height: vis_h,
                                                 offset_within_start: soff,
                                                 offset_in_grid: true,
+                                                caption_in_saved_gap,
                                             })
                                         } else if nested_h > available_h + 0.5 {
                                             let ncol = nested_table.col_count as usize;
@@ -1522,6 +1582,7 @@ impl LayoutEngine {
                                         });
                                         new_ctx
                                     });
+                                    let nested_node_index = cell_node.children.len();
                                     let table_h_rendered = self.layout_table(
                                         tree,
                                         &mut cell_node,
@@ -1545,6 +1606,28 @@ impl LayoutEngine {
                                         false,
                                         clamp_header_negative_para_offset,
                                     );
+                                    if is_split_end_row
+                                        && mixed_nested_split.is_none()
+                                        && nested_cut_rows.is_some_and(|(_, _, _, cap)| cap.is_some())
+                                        && cut_units.is_some_and(|(_, end)| {
+                                            self.has_saved_nested_continuation_at_cut(
+                                                cell, table, styles, end, cp_idx,
+                                            )
+                                        })
+                                    {
+                                        // The saved cap already limits the nested row. Avoid
+                                        // clipping its last line again at the outer cell.
+                                        if let Some(nested_node) = cell_node.children.get(nested_node_index) {
+                                            let nested_bottom = nested_node.bbox.y + nested_node.bbox.height;
+                                            if matches!(nested_node.node_type, RenderNodeType::Table(_))
+                                                && nested_bottom <= column_bottom
+                                            {
+                                                cell_node.bbox.height = cell_node.bbox.height.max(
+                                                    nested_bottom - cell_node.bbox.y,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let visible_table_h = mixed_nested_split
                                         .as_ref()
                                         .map(|split| split.flow_height)
@@ -2191,6 +2274,7 @@ impl LayoutEngine {
             row_count,
             table_x,
             table_y,
+            col_area.y + col_area.height,
             &row_heights,
             &resolved_row_heights,
             &row_col_x,

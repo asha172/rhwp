@@ -1,6 +1,8 @@
 //! 표 레이아웃 (layout_table + 셀 높이/줄범위 계산)
 
-use super::super::composer::{compose_paragraph, ComposedLine, ComposedParagraph};
+use super::super::composer::{
+    compose_paragraph, table_precedes_saved_line_break, ComposedLine, ComposedParagraph,
+};
 use super::super::height_measurer::{wrapper_cell_file_vpos_runs, MeasuredTable};
 use super::super::page_layout::LayoutRect;
 use super::super::render_tree::*;
@@ -10,7 +12,7 @@ use crate::model::control::Control;
 use crate::model::paragraph::Paragraph;
 use crate::model::style::{Alignment, BorderLine, CenterLine};
 use crate::model::table::{TablePageBreak, VerticalAlign};
-use crate::renderer::float_placement::signed_hwpunit;
+use crate::renderer::float_placement::{is_para_topbottom_float, signed_hwpunit};
 
 const ROWBREAK_OBJECT_BOTTOM_BLEED_TOLERANCE_PX: f64 = 64.0;
 
@@ -418,6 +420,8 @@ pub(crate) struct NestedTableSplit {
     /// 첫 줄들). 참 = 격자도 같이 끌어올려 모든 행에서 격자와 내용이 일치한다.
     /// 조각 전체 높이는 두 경우 모두 `visible_height` 로 같으므로 넘침량은 불변이다.
     pub offset_in_grid: bool,
+    /// The saved start of the following host paragraph already leaves room for the caption.
+    pub caption_in_saved_gap: bool,
 }
 
 /// 중첩 표에서 pixel offset/space를 행 범위로 변환한다.
@@ -437,6 +441,7 @@ pub(crate) fn calc_nested_split_rows(
             flow_height: 0.0,
             offset_within_start: 0.0,
             offset_in_grid: false,
+            caption_in_saved_gap: false,
         };
     }
 
@@ -505,7 +510,13 @@ pub(crate) fn calc_nested_split_rows(
         flow_height: visible_height,
         offset_within_start: 0.0,
         offset_in_grid: false,
+        caption_in_saved_gap: false,
     }
+}
+
+struct NestedCellSavedFlow {
+    paragraph_tops: Vec<i32>,
+    continuation: Option<(usize, usize, i32)>,
 }
 
 /// [#2089] 가로쓰기 셀 본문 배치의 셀-스코프 스칼라 묶음.
@@ -1077,7 +1088,8 @@ impl LayoutEngine {
             paper_w,
         );
 
-        let render_caption = should_render_table_caption(table, depth);
+        let caption_in_saved_gap = nested_split.is_some_and(|split| split.caption_in_saved_gap);
+        let render_caption = caption_in_saved_gap || should_render_table_caption(table, depth);
         let (caption_height, caption_spacing) = if render_caption {
             let ch = self.calculate_caption_height(&table.caption, styles);
             let cs = table
@@ -1408,6 +1420,14 @@ impl LayoutEngine {
                 use crate::model::shape::{CaptionDirection, CaptionVertAlign};
                 let (cap_x, cap_w, cap_y) = match caption.direction {
                     CaptionDirection::Top => (table_x, table_width, y_start),
+                    CaptionDirection::Bottom if caption_in_saved_gap => {
+                        // The reconstructed continuation grid can be wider than
+                        // the table's saved column-relative frame.
+                        let width = hwpunit_to_px(caption.max_width as i32, self.dpi);
+                        let x = col_area.x
+                            + hwpunit_to_px(table.common.horizontal_offset as i32, self.dpi);
+                        (x, width, table_y + table_height + caption_spacing)
+                    }
                     CaptionDirection::Bottom => (
                         table_x,
                         table_width,
@@ -1509,11 +1529,12 @@ impl LayoutEngine {
             // 중첩 표: outer_margin 포함 높이 반환
             let om_top = hwpunit_to_px(table.outer_margin_top as i32, self.dpi);
             let om_bottom = hwpunit_to_px(table.outer_margin_bottom as i32, self.dpi);
-            (table_height
-                + caption_flow_extra(&table.caption, caption_height, caption_spacing)
-                + om_top
-                + om_bottom)
-                .max(0.0)
+            let caption_extra = if caption_in_saved_gap {
+                0.0
+            } else {
+                caption_flow_extra(&table.caption, caption_height, caption_spacing)
+            };
+            (table_height + caption_extra + om_top + om_bottom).max(0.0)
         }
     }
 
@@ -2670,9 +2691,7 @@ impl LayoutEngine {
         row_filter: Option<(usize, usize)>,
         row_y: &[f64],
         effective_valign: VerticalAlign,
-        // [nest2 2026-08-31] 되감긴 저장 vpos 를 편 문단별 첫 seg vpos.
-        // `None` = 종전과 완전히 같은 원시 vpos 경로.
-        unwrapped_para_vpos: Option<&[i32]>,
+        saved_flow: Option<&NestedCellSavedFlow>,
         v: HorizontalCellVars,
     ) {
         let HorizontalCellVars {
@@ -2751,7 +2770,32 @@ impl LayoutEngine {
             let use_saved_cell_para_vpos = use_top_vpos_anchor
                 || trust_stored_cell_flow
                 || has_initial_tac_shape_host(&cell.paragraphs);
-            if use_saved_cell_para_vpos && !has_nested_table {
+            let continuation = saved_flow
+                .and_then(|flow| flow.continuation)
+                .filter(|&(para_index, line_index, _)| {
+                    para_index == cp_idx
+                        && !has_nested_table
+                        && para.controls.is_empty()
+                        && composed.lines.len() == para.line_segs.len()
+                        && composed.lines.get(line_index).is_some_and(|line| {
+                            let text_start = para.line_segs[line_index].text_start;
+                            let (char_start, _) =
+                                crate::renderer::composer::utf16_range_to_text_range(
+                                    &para.char_offsets,
+                                    text_start,
+                                    text_start,
+                                    para.text.chars().count(),
+                                );
+                            line.char_start == char_start
+                                && line.runs.iter().any(|run| !run.text.trim().is_empty())
+                        })
+                });
+            let start_line = continuation.map_or(0, |(_, line_index, _)| line_index);
+            if let Some((_, _, vpos)) = continuation {
+                // The saved restart is inside this paragraph. Anchor its first
+                // visible line directly and let the renderer keep its original index.
+                para_y = content_cell_y + pad_top + hwpunit_to_px(vpos, self.dpi);
+            } else if use_saved_cell_para_vpos && !has_nested_table {
                 if let Some(first_seg) = para.line_segs.first() {
                     if first_seg.vertical_pos >= 0 {
                         let spacing_before = styles
@@ -2761,8 +2805,8 @@ impl LayoutEngine {
                             .unwrap_or(0.0);
                         // [nest2 2026-08-31] 되감긴 저장 vpos 는 **펴서** 앵커한다.
                         // 되감김 증언이 없는 셀(대다수)은 `None` 이라 원시 vpos 그대로다.
-                        let anchor_vpos = unwrapped_para_vpos
-                            .and_then(|v| v.get(cp_idx).copied())
+                        let anchor_vpos = saved_flow
+                            .and_then(|flow| flow.paragraph_tops.get(cp_idx).copied())
                             .filter(|v| *v >= 0)
                             .unwrap_or(first_seg.vertical_pos);
                         let anchored_y = cell_para_line_anchor_y(
@@ -2837,7 +2881,7 @@ impl LayoutEngine {
                     let cell_bottom = cell_y + cell_h;
                     let mut sim_y = para_y;
                     let mut fit = composed.lines.len();
-                    for (li, line) in composed.lines.iter().enumerate() {
+                    for (li, line) in composed.lines.iter().enumerate().skip(start_line) {
                         let lh = hwpunit_to_px(line.line_height, self.dpi);
                         if sim_y + lh > cell_bottom + 0.5 {
                             fit = li;
@@ -2849,7 +2893,7 @@ impl LayoutEngine {
                 } else {
                     composed.lines.len()
                 };
-                let numbered_comp = if end_line > 0 {
+                let numbered_comp = if start_line == 0 && end_line > 0 {
                     self.apply_paragraph_numbering(
                         Some(composed),
                         para,
@@ -2867,7 +2911,7 @@ impl LayoutEngine {
                     styles,
                     &inner_area,
                     para_y,
-                    0,
+                    start_line,
                     end_line,
                     section_index,
                     cp_idx,
@@ -3650,6 +3694,7 @@ impl LayoutEngine {
                                 // (para_y_before_compose 에 이미 ls[0].vpos 가 누적되어 있음.)
                                 let table_anchor_y = if has_preceding_text
                                     && para.line_segs.len() > 1
+                                    && !table_precedes_saved_line_break(para)
                                 {
                                     let first_vpos =
                                         para.line_segs.first().map(|f| f.vertical_pos).unwrap_or(0);
@@ -4374,11 +4419,15 @@ impl LayoutEngine {
                     // 최상위 표(depth==0)는 대상 아님 —
                     // `should_absorb_midpage_saved_vpos_reset` 가 따로 다룬다.
                     if depth > 0 {
-                        self.nested_cell_unwrapped_para_vpos(table, cell, r)
+                        let cut = row_filter
+                            .filter(|&(start_row, _)| start_row == r && split_offset_in_grid)
+                            .map(|_| cell_y - content_cell_y)
+                            .filter(|offset| *offset > 0.5);
+                        self.nested_cell_saved_flow(table, cell, r, cut)
                     } else {
                         None
                     }
-                    .as_deref(),
+                    .as_ref(),
                     HorizontalCellVars {
                         cell_idx,
                         r,
@@ -5313,14 +5362,15 @@ impl LayoutEngine {
     /// 최상위 표 행은 대상이 아니다 — 그쪽은 `should_absorb_midpage_saved_vpos_reset` 이
     /// 의도적으로 다르게 다룬다.
     ///
-    /// 반환: 문단별 편 좌표 first vpos(HWPUNIT). 되감김이 없거나 행이 증언 대상이 아니면 `None`
-    /// (그러면 호출부는 종전과 **완전히 같은** 원시 vpos 경로로 간다).
-    fn nested_cell_unwrapped_para_vpos(
+    /// Unwrap the stored positions and retain the first within-paragraph
+    /// restart when the visible row starts at the matching saved cut.
+    fn nested_cell_saved_flow(
         &self,
         nt: &crate::model::table::Table,
         cell: &crate::model::table::Cell,
         ri: usize,
-    ) -> Option<Vec<i32>> {
+        visible_cut: Option<f64>,
+    ) -> Option<NestedCellSavedFlow> {
         // 값싼 선행 판정 — 이 셀 자체에 되감김이 없으면 행 전수 스캔조차 하지 않는다.
         let mut prev_end: i32 = 0;
         let mut has_rewind = false;
@@ -5340,14 +5390,24 @@ impl LayoutEngine {
             return None;
         }
         // 행 단위 증언 게이트(정본 술어 재사용).
-        self.nested_row_stored_split_offset(nt, ri)?;
+        let saved_cut = self.nested_row_stored_split_offset(nt, ri)?;
+        let resumes_at_saved_cut = visible_cut.is_some_and(|cut| (cut - saved_cut).abs() <= 1.0);
         let mut base: i32 = 0;
         let mut prev_end: i32 = 0;
-        let mut out: Vec<i32> = Vec::with_capacity(cell.paragraphs.len());
-        for p in &cell.paragraphs {
+        let mut paragraph_tops = Vec::with_capacity(cell.paragraphs.len());
+        let mut continuation = None;
+        for (para_index, para) in cell.paragraphs.iter().enumerate() {
             let mut first: Option<i32> = None;
-            for seg in &p.line_segs {
+            for (line_index, seg) in para.line_segs.iter().enumerate() {
                 if prev_end > 0 && seg.vertical_pos >= 0 && seg.vertical_pos < prev_end {
+                    if resumes_at_saved_cut
+                        && base == 0
+                        && seg.vertical_pos == 0
+                        && line_index > 0
+                        && seg.text_start > para.line_segs[line_index - 1].text_start
+                    {
+                        continuation = Some((para_index, line_index, prev_end));
+                    }
                     base += prev_end;
                 }
                 if first.is_none() {
@@ -5355,9 +5415,12 @@ impl LayoutEngine {
                 }
                 prev_end = seg.vertical_pos + seg.line_height;
             }
-            out.push(first.unwrap_or(-1));
+            paragraph_tops.push(first.unwrap_or(-1));
         }
-        Some(out)
+        Some(NestedCellSavedFlow {
+            paragraph_tops,
+            continuation,
+        })
     }
 
     /// [nest2 2026-08-31] 이 문단의 중첩행 유닛 중 **아래한글이 그 앞에서 쪽을 갈랐다**고
@@ -6939,6 +7002,187 @@ impl LayoutEngine {
             && (avail_height - consumed_height) > avail_height * 0.5
     }
 
+    fn stored_cell_unit_line<'a>(
+        cell: &'a crate::model::table::Cell,
+        unit: &CellUnit,
+    ) -> Option<&'a crate::model::paragraph::LineSeg> {
+        use crate::model::paragraph::LineSeg;
+        cell.paragraphs
+            .get(unit.para_idx)?
+            .line_segs
+            .get(unit.vis_start)
+            .filter(|seg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
+    }
+
+    fn saved_plain_float_cut_height(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+        end: usize,
+    ) -> Option<f64> {
+        use crate::model::paragraph::LineSeg;
+
+        if table.row_count != 1
+            || table.col_count != 1
+            || table.page_break != TablePageBreak::RowBreak
+            || !is_para_topbottom_float(&table.common)
+            || start >= end
+            || !units.get(end)?.hard_break_before
+        {
+            return None;
+        }
+        let saved_line = |unit: &CellUnit, line_index| {
+            cell.paragraphs
+                .get(unit.para_idx)?
+                .line_segs
+                .get(line_index)
+                .filter(|seg: &&LineSeg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
+        };
+        let head = saved_line(&units[start], units[start].vis_start)?;
+        let next = saved_line(&units[end], units[end].vis_start)?;
+        let tail = |end: usize| {
+            let unit = &units[end - 1];
+            saved_line(unit, unit.vis_end.checked_sub(1)?)
+        };
+        if head.vertical_pos != 0
+            || next.vertical_pos != 0
+            || units[start..=end].iter().any(|unit| unit.nested_row.is_some())
+            || units[start + 1..end].iter().any(|unit| unit.hard_break_before)
+        {
+            return None;
+        }
+
+        // The declared first box and its saved internal break must agree before
+        // the later saved cuts can also provide a floor for the painted lines.
+        let first_end = if start == 0 {
+            end
+        } else {
+            units[1..=start].iter().position(|unit| unit.hard_break_before)? + 1
+        };
+        let first_next = &units[first_end];
+        let first_tail = tail(first_end)?;
+        if first_next.vis_start == 0
+            || units[first_end - 1].para_idx != first_next.para_idx
+            || saved_line(first_next, first_next.vis_start)?.vertical_pos != 0
+            || first_tail.vertical_pos <= 0
+            || i64::from(first_tail.vertical_pos) + i64::from(first_tail.line_height)
+                != i64::from(table.common.height)
+        {
+            return None;
+        }
+        let last = tail(end)?;
+        let line_bottom = last.vertical_pos.saturating_add(last.line_height);
+        // Preserve the antialiased edge of the last stored text line.
+        Some(hwpunit_to_px(line_bottom, self.dpi) + 1.0)
+    }
+
+    fn saved_height_before_nested_page_start(
+        &self,
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+        end: usize,
+    ) -> Option<f64> {
+        let next = units.get(end)?;
+        if start >= end || !next.hard_break_before || next.nested_row != Some(0) {
+            return None;
+        }
+        let nested_start = Self::stored_cell_unit_line(cell, next)?;
+        let first = &units[start];
+        let last = &units[end - 1];
+        if nested_start.vertical_pos != 0
+            || first.nested_row.is_some()
+            || last.nested_row.is_some()
+            || Self::stored_cell_unit_line(cell, first)?.vertical_pos != 0
+            || units[start + 1..end].iter().any(|unit| unit.hard_break_before)
+        {
+            return None;
+        }
+        let last = Self::stored_cell_unit_line(cell, last)?;
+        Some(hwpunit_to_px(last.vertical_pos.saturating_add(last.line_height), self.dpi))
+    }
+
+    fn terminal_end_before_saved_blank_page(
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<usize> {
+        let first = units.get(start)?;
+        if !first.hard_break_before
+            || first.nested_row != Some(0)
+            || Self::stored_cell_unit_line(cell, first)?.vertical_pos != 0
+        {
+            return None;
+        }
+        let first_blank = start + units[start..].iter().rposition(|unit| !unit.empty_spacer)? + 1;
+        let blank = units.get(first_blank)?;
+        if Self::stored_cell_unit_line(cell, blank)?.vertical_pos != 0
+            || units[first_blank..].iter().any(|unit| {
+                unit.has_content
+                    || Self::stored_cell_unit_line(cell, unit).is_none()
+                    || !cell.paragraphs.get(unit.para_idx).is_some_and(|para| {
+                        styles.para_styles.get(para.para_shape_id as usize).is_some_and(|style| {
+                            style.head_type == crate::model::style::HeadType::None
+                        })
+                    })
+            })
+        {
+            return None;
+        }
+        Some(first_blank)
+    }
+
+    fn nested_continuation_matches_saved_wrapper_page(
+        cell: &crate::model::table::Cell,
+        previous: &CellUnit,
+        next: &CellUnit,
+    ) -> bool {
+        use crate::model::paragraph::LineSeg;
+
+        if next.nested_row_frag_offset <= 0.5
+            || next.para_idx != previous.para_idx
+            || next.nested_row != previous.nested_row
+        {
+            return false;
+        }
+        let Some(host) = Self::stored_cell_unit_line(cell, next) else {
+            return false;
+        };
+        cell.paragraphs.get(next.para_idx + 1).is_some_and(|para| {
+            para.text.trim().is_empty()
+                && para.controls.is_empty()
+                && para.line_segs.first().is_some_and(|line| {
+                    line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                        && line.vertical_pos >= 0
+                        && line.vertical_pos < host.vertical_pos
+                })
+        })
+    }
+
+    pub(super) fn has_saved_nested_continuation_at_cut(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        end: usize,
+        para_idx: usize,
+    ) -> bool {
+        if table.page_break != TablePageBreak::RowBreak || table.common.treat_as_char {
+            return false;
+        }
+        let units = self.cell_units(cell, table, styles);
+        let Some(previous) = end.checked_sub(1).and_then(|index| units.get(index)) else {
+            return false;
+        };
+        units.get(end).is_some_and(|next| {
+            next.para_idx == para_idx
+                && Self::nested_continuation_matches_saved_wrapper_page(cell, previous, next)
+        })
+    }
+
     /// [Task #993] 분할 표 행 컷을 전진시킨다 — 분할 표 페이지네이션의 단일 권위 함수.
     ///
     /// `start_cut`(이전 페이지까지 셀별 소비 유닛 수)에서 시작해, 각 셀을 공통
@@ -7034,6 +7278,16 @@ impl LayoutEngine {
                     j = units.len();
                     break;
                 }
+                // Keep the stored nested-row continuation on the next page
+                // when the enclosing cell also resets after that table.
+                if j > start
+                    && table.page_break == TablePageBreak::RowBreak
+                    && !table.common.treat_as_char
+                    && Self::nested_continuation_matches_saved_wrapper_page(cell, &units[j - 1], u)
+                {
+                    hit_hard_break = true;
+                    break;
+                }
                 // [Task #1658] 미세 fragment 낭비 페이지 방지: 거대 셀이 페이지를 가로질러 분할될
                 // 때 셀 내용 vpos reset(hard_break_before)이 촘촘하면, 잔여공간이 충분한데도 reset 마다
                 // 페이지를 끊어 2줄 이하만 담은 낭비 페이지가 양산된다(법령 별표 거대 셀:
@@ -7047,6 +7301,33 @@ impl LayoutEngine {
                     && !u.empty_spacer
                     && h + u.height <= avail_height
                     && avail_height - h > HARD_BREAK_REMAINING_TOLERANCE_PX;
+                if start == 0
+                    && j > start
+                    && relaxed_hard_break
+                    && u.hard_break_before
+                    && self
+                        .saved_plain_float_cut_height(table, cell, &units, start, j)
+                        .is_some_and(|height| height <= avail_height)
+                {
+                    hit_hard_break = true;
+                    break;
+                }
+                // A saved restart at the start of a nested table assigns the table
+                // to the next page when only a prefix can fit here.
+                if let Some(saved_height) = self
+                    .saved_height_before_nested_page_start(cell, &units, start, j)
+                    .filter(|height| relaxed_hard_break && *height <= avail_height)
+                {
+                    let nested_height: f64 = units[j..]
+                        .iter()
+                        .take_while(|unit| unit.para_idx == u.para_idx && unit.nested_row.is_some())
+                        .map(|unit| unit.height)
+                        .sum();
+                    if nested_height <= avail_height && h.max(saved_height) + nested_height > avail_height {
+                        hit_hard_break = true;
+                        break;
+                    }
+                }
                 if j > start
                     && u.hard_break_before
                     && (rewind_internal_hard_break_orphan
@@ -7152,11 +7433,19 @@ impl LayoutEngine {
                 fully_consumed = false;
             }
             // 컷 조각(j < len)의 소비는 마지막 유닛의 뒤 줄간격을 빼고 센다 — 맞춤 판정과 같은 양.
-            let h_extent = if j < units.len() && j > start {
+            let mut h_extent = if j < units.len() && j > start {
                 h - units[j - 1].trailing_ls
             } else {
                 h
             };
+            if let Some(saved_height) =
+                self.saved_height_before_nested_page_start(cell, &units, start, j)
+            {
+                h_extent = h_extent.max(saved_height);
+            }
+            if let Some(saved_height) = self.saved_plain_float_cut_height(table, cell, &units, start, j) {
+                h_extent = h_extent.max(saved_height);
+            }
             if h_extent > consumed_height {
                 consumed_height = h_extent;
             }
@@ -8311,6 +8600,7 @@ impl LayoutEngine {
             // the host cell starts below it.
             offset_within_start,
             offset_in_grid: false,
+            caption_in_saved_gap: false,
         })
     }
 
@@ -8575,10 +8865,31 @@ impl LayoutEngine {
             } else {
                 self.mixed_nested_flow_extra_from_cut(cell, table, styles, su, eu)
             };
-            let mut content: f64 =
-                units[su..eu].iter().map(|u| u.height).sum::<f64>() + mixed_nested_extra;
+            // Terminal blank lines stored on the next page don't enlarge this
+            // nested-table continuation. Keep the logical cut at the cell end.
+            let height_end = if su > 0
+                && end_cut.is_empty()
+                && table.page_break == TablePageBreak::RowBreak
+                && !table.common.treat_as_char
+            {
+                Self::terminal_end_before_saved_blank_page(cell, &units, su, styles).unwrap_or(eu)
+            } else {
+                eu
+            };
+            let mut content: f64 = units[su..height_end].iter().map(|u| u.height).sum::<f64>()
+                + mixed_nested_extra;
             if eu < units.len() && eu > su {
                 content -= units[eu - 1].trailing_ls;
+            }
+            if let Some(saved_height) =
+                self.saved_height_before_nested_page_start(cell, &units, su, eu)
+            {
+                content = content.max(saved_height);
+            }
+            if let Some(saved_height) =
+                self.saved_plain_float_cut_height(table, cell, &units, su, eu)
+            {
+                content = content.max(saved_height);
             }
             let (_, _, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
             let has_visible_cut = units[su..eu]

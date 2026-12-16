@@ -471,6 +471,39 @@ fn inject_footnote_markers(lines: &mut [ComposedLine], positions: &[(usize, u16)
     }
 }
 
+// A table followed by a hard break can occupy the first saved line. In that
+// case the second LineSeg is the trailing empty line, not the table line.
+pub(crate) fn table_precedes_saved_line_break(para: &Paragraph) -> bool {
+    let [Control::Table(table)] = para.controls.as_slice() else {
+        return false;
+    };
+    let [first, trailing] = para.line_segs.as_slice() else {
+        return false;
+    };
+    let Some(spaces) = para.text.strip_suffix('\n') else {
+        return false;
+    };
+    let Some(&break_offset) = para.char_offsets.last() else {
+        return false;
+    };
+    let outer_height = i64::from(table.common.height)
+        + i64::from(table.outer_margin_top)
+        + i64::from(table.outer_margin_bottom);
+    let trailing_top = i64::from(first.vertical_pos)
+        + i64::from(first.line_height)
+        + i64::from(first.line_spacing);
+    table.common.treat_as_char
+        && first.text_start == 0
+        && outer_height > i64::from(trailing.line_height)
+        && trailing.line_height > 0
+        && i64::from(first.line_height) == outer_height
+        && trailing.text_start > break_offset
+        && i64::from(trailing.vertical_pos) == trailing_top
+        && (first.tag | trailing.tag) & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+        && spaces.chars().all(|ch| ch == ' ' || ch == '\t')
+        && para.control_text_positions() == [spaces.chars().count()]
+}
+
 /// 문단의 텍스트를 줄별로 분할하고, 각 줄 내에서 CharShapeRef 경계에 따라 분할한다.
 fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
     if para.line_segs.is_empty() {
@@ -595,6 +628,7 @@ fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
         if let (true, Some(nl_pos)) = (has_tac, newline_pos) {
             let pre_text: String = line_text.chars().take(nl_pos).collect();
             let pre_end = text_start + nl_pos;
+            let table_on_saved_first_line = line_idx == 0 && table_precedes_saved_line_break(para);
 
             if !pre_text.is_empty() && !lines.is_empty() {
                 // \n 앞 텍스트를 이전 ComposedLine에 합침 (한컴 방식: \n 전 전체가 한 줄)
@@ -608,7 +642,7 @@ fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
                 );
                 prev.runs.append(&mut extra_runs);
                 prev.has_line_break = true;
-            } else if !pre_text.is_empty() {
+            } else if !pre_text.is_empty() || table_on_saved_first_line {
                 // 이전 줄이 없으면 새 ComposedLine 생성
                 let pre_runs = split_by_char_shapes(
                     &pre_text,
@@ -617,7 +651,8 @@ fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
                     &para.char_offsets,
                     &para.char_shapes,
                 );
-                let pre_lh = if line_seg.text_height > 0
+                let pre_lh = if !table_on_saved_first_line
+                    && line_seg.text_height > 0
                     && line_seg.text_height < line_seg.line_height / 3
                 {
                     line_seg.text_height
@@ -634,6 +669,11 @@ fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
                     has_line_break: true,
                     char_start: text_start,
                 });
+            }
+
+            if table_on_saved_first_line {
+                // The next saved line already represents the empty line after the break.
+                continue;
             }
 
             // \n 이후: 표 줄 (빈 runs, 표는 layout에서 별도 처리)

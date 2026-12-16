@@ -46,6 +46,7 @@ struct BlockTableRowScan {
     split_block_start: Option<usize>,
     split_end_cut: Vec<usize>,
     split_end_limit: f64,
+    retained_saved_small_row_cut: bool,
 }
 
 /// [#2085] 표 행-스캔의 조각-스코프 읽기 스칼라 묶음.
@@ -14669,6 +14670,7 @@ impl TypesetEngine {
             mut split_block_start,
             mut split_end_cut,
             mut split_end_limit,
+            mut retained_saved_small_row_cut,
         } = scan;
         let mut r = cursor_row;
         while r < row_count {
@@ -14881,8 +14883,23 @@ impl TypesetEngine {
                         genuinely_page_larger
                     );
                 }
+                // A stored first float fragment can end after one visible line of
+                // the first row in a rowspan block. The saved box and its cell reset
+                // agree at the body edge, so deferring that line also delays the
+                // remaining lines of this cell on the following fragments.
+                let saved_first_row_cut_fits = !is_continuation
+                    && r > cursor_row
+                    && genuinely_page_larger
+                    && rowbreak_hard_break_row == Some(b_start)
+                    && is_para_topbottom_float(&table.common)
+                    && signed_hwpunit(table.common.vertical_offset) > 0
+                    && (stored_float_fragment_height - avail_for_rows).abs() <= 0.5
+                    && res.hit_hard_break
+                    && res.consumed_height > 0.0
+                    && row_top + res.consumed_height <= stored_float_fragment_height;
                 let allow_block_split = if rowbreak_rowspan_block {
                     r == cursor_row
+                        || saved_first_row_cut_fits
                         || (res.hit_hard_break && res.consumed_height >= MIN_TOP_KEEP_PX)
                         || (stored_fragment_ends_inside_row
                             && res.hit_hard_break
@@ -15329,8 +15346,22 @@ impl TypesetEngine {
             let nested_atomic_defer = res.split_inside_nested
                 && r > cursor_row
                 && row_total <= st.base_available_height();
+            let saved_first_row_cut_fits = !is_continuation
+                && mt.allows_row_break_split()
+                && is_para_topbottom_float(&table.common)
+                && signed_hwpunit(table.common.vertical_offset) > 0
+                && res.hit_hard_break
+                && res.consumed_height > 0.0
+                // The stored fragment height can exclude its trailing outer
+                // margin. The recorded cell break and its painted line must
+                // still fit in the stored extent.
+                && (stored_float_fragment_height - avail_for_rows).abs()
+                    <= hwpunit_to_px(i32::from(table.outer_margin_bottom.max(0)), self.dpi).max(0.5)
+                && row_top + padding + res.consumed_height
+                    <= stored_float_fragment_height.min(avail_for_rows);
             if r > cursor_row
-                && (res.consumed_height < MIN_TOP_KEEP_PX || nested_atomic_defer)
+                && ((res.consumed_height < MIN_TOP_KEEP_PX && !saved_first_row_cut_fits)
+                    || nested_atomic_defer)
             {
                 if nested_atomic_defer && std::env::var("RHWP_DIAG_SCAN").is_ok() {
                     eprintln!(
@@ -15422,6 +15453,8 @@ impl TypesetEngine {
                     split_end_cut = res.end_cut.clone();
                     split_end_limit = res.consumed_height;
                     consumed += cs_before + split_total;
+                    retained_saved_small_row_cut =
+                        saved_first_row_cut_fits && res.consumed_height < MIN_TOP_KEEP_PX;
                 }
             }
             break;
@@ -15432,6 +15465,7 @@ impl TypesetEngine {
             split_block_start,
             split_end_cut,
             split_end_limit,
+            retained_saved_small_row_cut,
         }
     }
 
@@ -15894,7 +15928,6 @@ impl TypesetEngine {
                     && bottom_px <= available + DECLARED_FLOAT_FIT_TOLERANCE_PX
             });
             if declared_overflows_current
-                && saved_object_bottom_fits_current
                 && table_total > available
                 && table.caption.is_none()
                 && signed_hwpunit(table.common.vertical_offset) > 0
@@ -15965,6 +15998,7 @@ impl TypesetEngine {
                 && declared_overflows_current
                 && !saved_object_bottom_fits_current
                 && !saved_anchor_splits_here
+                && saved_first_fragment_origin.is_none()
                 && !single_row_object_declared_fits_current
                 && (saved_span.is_some() || measured_fits_current)
                 && declared_total <= available
@@ -16870,6 +16904,7 @@ impl TypesetEngine {
                 mut split_block_start,
                 mut split_end_cut,
                 mut split_end_limit,
+                mut retained_saved_small_row_cut,
             } = self.scan_block_table_split_rows(
                 st,
                 &layout_engine,
@@ -16901,6 +16936,7 @@ impl TypesetEngine {
                     split_block_start: None,
                     split_end_cut: Vec::new(),
                     split_end_limit: 0.0,
+                    retained_saved_small_row_cut: false,
                 },
             );
             if end_row <= cursor_row {
@@ -16964,6 +17000,7 @@ impl TypesetEngine {
                         split_block_start: None,
                         split_end_cut: Vec::new(),
                         split_end_limit: 0.0,
+                        retained_saved_small_row_cut: false,
                     },
                 );
                 if std::env::var("RHWP_DIAG_SCAN").is_ok() {
@@ -16977,6 +17014,7 @@ impl TypesetEngine {
                 split_block_start = rescan.split_block_start;
                 split_end_cut = rescan.split_end_cut;
                 split_end_limit = rescan.split_end_limit;
+                retained_saved_small_row_cut = rescan.retained_saved_small_row_cut;
                 if end_row <= cursor_row {
                     end_row = cursor_row + 1;
                 }
@@ -17080,9 +17118,40 @@ impl TypesetEngine {
                 break;
             }
 
+            // The stored single host line can sit above the float, in the
+            // gap its positive paragraph-relative offset already reserves.
+            // The verified first row cut keeps that exact anchor on this page.
+            let mut first_fragment_top = saved_first_fragment_top;
+            if retained_saved_small_row_cut
+                && para.controls.len() == 1
+                && fmt.line_heights.len() == 1
+                && para_has_visible_text(para)
+                && !st.pre_emitted_host_paras.contains(&para_idx)
+            {
+                if let [line] = para.line_segs.as_slice() {
+                    let host_top = hwpunit_to_px(
+                        line.vertical_pos.saturating_sub(st.vpos_page_base.unwrap_or(0)),
+                        self.dpi,
+                    );
+                    let offset = signed_hwpunit(table.common.vertical_offset);
+                    if !is_synthetic_line_seg(line)
+                        && line.text_height > 0
+                        && offset >= line.text_height
+                        && (host_top - st.current_height).abs() <= 0.5
+                    {
+                        st.current_items.push(PageItem::PartialParagraph {
+                            para_index: para_idx,
+                            start_line: 0,
+                            end_line: 1,
+                        });
+                        st.pre_emitted_host_paras.insert(para_idx);
+                        first_fragment_top = Some(host_top + hwpunit_to_px(offset, self.dpi));
+                    }
+                }
+            }
             // 중간 fragment 배치
             if !is_continuation {
-                if let Some(saved_top) = saved_first_fragment_top {
+                if let Some(saved_top) = first_fragment_top {
                     st.reanchored_table_offsets
                         .insert((para_idx, ctrl_idx), saved_top);
                 }
