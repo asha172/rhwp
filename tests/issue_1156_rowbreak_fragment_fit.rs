@@ -78,16 +78,24 @@ fn synam_001_page5_splits_large_rowspan_block_like_hancom() {
         page5.contains("PartialTable   pi=69 ci=0  rows=0..5"),
         "page 5 should start the financial-assets row instead of deferring it:\n{page5}"
     );
-    assert!(
-        page5.contains("end_cut=[2, 2]"),
-        "page 5 should keep the first visible slice of row 4:\n{page5}"
-    );
+    // In pdf/synam-001-2022.pdf the financial-assets paragraph begins at the
+    // foot of page 5 and its second line starts page 6.
+    let text_on_page = |page| {
+        doc.extract_page_text_native(page)
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let text5 = text_on_page(4);
+    let text6 = text_on_page(5);
+    let first_line = "주식,수익증권,출자금,출자지분,부동산(연금)신탁:최종시세가액.이경우비상장주";
+    let second_line = "식의평가에관하여는「상속세및증여세법시행령」제54조제1항을준용한다.";
+    assert_eq!(text5.matches(first_line).count(), 1);
+    assert!(!text5.contains(second_line));
+    assert!(!text6.contains(first_line));
+    assert_eq!(text6.matches(second_line).count(), 1);
 
     let page6 = doc.dump_page_items(Some(5));
-    assert!(
-        page6.contains("start_cut=[2, 2]"),
-        "page 6 should continue the row 4 split from page 5:\n{page6}"
-    );
     assert!(
         page6.contains("FullParagraph  pi=72"),
         "page 6 should also contain the illegal-transfer body paragraph:\n{page6}"
