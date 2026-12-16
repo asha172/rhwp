@@ -619,6 +619,7 @@ fn fill_lines(
     default_tab_width: f64,
     korean_break_unit: u8,
     condense_min_space: u8,
+    word_line_metrics: bool,
 ) -> Vec<LineBreakResult> {
     if tokens.is_empty() {
         return vec![LineBreakResult {
@@ -803,8 +804,17 @@ fn fill_lines(
                         effective_width,
                         *max_font_size,
                     );
-                if condensed_candidate > effective_width + LINE_BREAK_TOLERANCE
-                    || !condense_pull_allowed
+                // Word-compatible sentence punctuation may extend past the
+                // right margin when its starting point still fits inside.
+                let dangling_sentence_punctuation = word_line_metrics
+                    && *start_idx > line_start_idx
+                    && *end_idx - *start_idx == 1
+                    && matches!(text_chars[*start_idx], '.' | ',')
+                    && condensed_line_width_hwp(lw, line_space_savings)
+                        <= effective_width + LINE_BREAK_TOLERANCE;
+                if !dangling_sentence_punctuation
+                    && (condensed_candidate > effective_width + LINE_BREAK_TOLERANCE
+                        || !condense_pull_allowed)
                 {
                     if *start_idx > line_start_idx {
                         if let Some(_) = last_break_token_idx {
@@ -1212,6 +1222,7 @@ pub(crate) fn reflow_line_segs(
         tab_width,
         korean_break_unit,
         condense_min_space,
+        styles.word_line_factors.is_some(),
     );
     let mut new_line_segs: Vec<LineSeg> = Vec::new();
     for lb in &line_breaks {
@@ -1506,5 +1517,37 @@ fn compute_line_spacing_hwp(
             let min_hwp = px_to_hwpunit(ls_value, dpi);
             (min_hwp - line_height_hwp).max(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod word_wrap_tests {
+    use super::*;
+
+    #[test]
+    fn word_layout_keeps_a_period_that_begins_within_the_line() {
+        let chars = ['가', '.'];
+        let tokens: Vec<_> = [10.0, 3.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, width)| BreakToken::Text {
+                start_idx: index,
+                end_idx: index + 1,
+                width,
+                max_font_size: 10.0,
+                char_widths: Vec::new(),
+            })
+            .collect();
+
+        let word_lines = fill_lines(&tokens, &chars, 11.0, 0.0, 48.0, 1, 0, true);
+        assert_eq!(word_lines.len(), 1);
+        assert_eq!(word_lines[0].end_idx, chars.len());
+
+        let native_lines = fill_lines(&tokens, &chars, 11.0, 0.0, 48.0, 1, 0, false);
+        assert_eq!(native_lines.len(), 2);
+        assert_eq!(native_lines[0].end_idx, 1);
+
+        let word_lines = fill_lines(&tokens, &chars, 9.0, 0.0, 48.0, 1, 0, true);
+        assert_eq!(word_lines.len(), 2);
     }
 }

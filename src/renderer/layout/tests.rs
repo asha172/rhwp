@@ -271,6 +271,7 @@ fn test_layout_with_composed_styles() {
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
 
     let styles = ResolvedStyleSet {
+        word_line_factors: None,
         hwp3_variant: false,
         char_styles: vec![
             ResolvedCharStyle {
@@ -403,6 +404,7 @@ fn test_layout_multi_run_x_position() {
 
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
     let styles = ResolvedStyleSet {
+        word_line_factors: None,
         hwp3_variant: false,
         char_styles: vec![
             ResolvedCharStyle {
@@ -485,6 +487,7 @@ fn test_resolved_to_text_style() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        word_line_factors: None,
         hwp3_variant: false,
         char_styles: vec![ResolvedCharStyle {
             font_family: "나눔고딕".to_string(),
@@ -518,6 +521,7 @@ fn test_resolved_to_text_style_with_ratio() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        word_line_factors: None,
         hwp3_variant: false,
         char_styles: vec![ResolvedCharStyle {
             font_family: "함초롬돋움".to_string(),
@@ -1464,6 +1468,7 @@ fn test_tac_leading_width_block_table_full_line() {
         char_start: 0,
     };
     let composed = ComposedParagraph {
+        fit_saved_cell_continuation: false,
         lines: vec![line],
         para_style_id: 0,
         inline_controls: Vec::new(),
@@ -1558,6 +1563,7 @@ fn test_tac_leading_width_inline_table_partial() {
         char_start: 0,
     };
     let composed = ComposedParagraph {
+        fit_saved_cell_continuation: false,
         lines: vec![line],
         para_style_id: 0,
         inline_controls: Vec::new(),

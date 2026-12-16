@@ -403,6 +403,9 @@ fn fixup_line_segs_for_variant(paragraphs: &mut [crate::model::paragraph::Paragr
 }
 
 fn apply_hwp3_origin_fixup(doc: &mut Document) {
+    if doc.doc_info.uses_word_line_metrics() {
+        return;
+    }
     // [#1880 v2] rhwp HWPX→HWP 변환본(is_hwpx_variant, #1886 마커)은 한컴
     // HWP3→HWP5 변환본이 아니다 — 결정론 마커가 비율 휴리스틱에 우선한다.
     // 미게이트 시 저-스타일 대형 문서(2959953)가 비율에 걸려 margin_bottom

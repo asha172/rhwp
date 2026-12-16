@@ -309,7 +309,20 @@ impl LayoutEngine {
                         styles,
                     );
                     // [#2291] 부실 저장(ls==1·실폭 초과) 재분할 — 가로쓰기 셀 한정.
-                    if cell.text_direction == 0 {
+                    let rowbreak = matches!(
+                        table.page_break,
+                        crate::model::table::TablePageBreak::RowBreak
+                    ) && !table.common.treat_as_char;
+                    if cell.text_direction == 0
+                        && !(rowbreak
+                            && crate::renderer::composer::preserve_saved_cell_continuation(
+                                cell,
+                                cpi,
+                                comp,
+                                inner_width,
+                                styles,
+                            ))
+                    {
                         crate::renderer::composer::recompose_stored_single_line_if_overflowing(
                             comp,
                             para,
@@ -404,7 +417,28 @@ impl LayoutEngine {
                 } else {
                     usize::MAX
                 };
-                Some((su, eu))
+                let saved_cut = (cell.row_span == 2
+                    && ((straddles_fragment_start && cell_row + 1 == start_row)
+                        || (straddles_fragment_end && cell_row + 1 == render_range_end)))
+                    .then(|| self.saved_two_row_span_prefix(table, cell_row, styles))
+                    .flatten()
+                    .and_then(|(prefixes, _)| {
+                        prefixes
+                            .into_iter()
+                            .find_map(|(col, cut)| (col == cell.col).then_some(cut))
+                    });
+                Some((
+                    if straddles_fragment_start {
+                        saved_cut.unwrap_or(su)
+                    } else {
+                        su
+                    },
+                    if straddles_fragment_end {
+                        saved_cut.unwrap_or(eu)
+                    } else {
+                        eu
+                    },
+                ))
             } else {
                 None
             };
@@ -1604,6 +1638,7 @@ impl LayoutEngine {
         host_margin_left: f64,
         host_margin_right: f64,
         measured_table: Option<&MeasuredTable>,
+        word_flow_rows: bool,
         clamp_header_negative_para_offset: bool,
     ) -> f64 {
         let para = match paragraphs.get(para_index) {
@@ -1692,13 +1727,19 @@ impl LayoutEngine {
 
         // ── 1. 열 폭 계산 + 2. 행 높이 계산 (table_layout 공유 메서드) ──
         let col_widths = self.resolve_column_widths(table, col_count);
-        let mut row_heights = self.resolve_row_heights(
-            table,
-            col_count,
-            row_count,
-            measured_table,
-            styles,
-            table.common.treat_as_char,
+        // Word flow breaks between complete rows using these measured heights.
+        let word_flow_measurement = measured_table
+            .filter(|mt| word_flow_rows && mt.row_heights.len() == row_count);
+        let mut row_heights = word_flow_measurement.map_or_else(
+            || self.resolve_row_heights(
+                table,
+                col_count,
+                row_count,
+                measured_table,
+                styles,
+                table.common.treat_as_char,
+            ),
+            |mt| mt.row_heights.clone(),
         );
         // [Task #1748] 컷 걸침 rowspan 셀의 이전 프래그먼트 소비 높이 재계산용 —
         // 2b 컷 오버라이드 이전의 원본 행 높이 (프래그먼트 무관 값).
@@ -1710,7 +1751,7 @@ impl LayoutEngine {
         // 단일 측정 공간(advance_row_cut/cell_units)을 공유해야 분할 표가
         // 페이지를 넘지 않는다. 분할 행은 start_cut/end_cut 범위, 그 외 행은
         // 전체 콘텐츠. rowspan 연속 행(컷 0)은 resolve_row_heights 결과 유지.
-        {
+        if word_flow_measurement.is_none() {
             let split_last_row = end_row.saturating_sub(1);
             let mut rows_to_set: std::collections::BTreeSet<usize> = (start_row..end_row).collect();
             // 연속분 머리행 반복 — start_row 이전의 반복 제목행도 렌더된다.
@@ -1743,11 +1784,21 @@ impl LayoutEngine {
             let any_block_cut = start_cut_is_block || end_cut_is_block;
             let preserve_uncut_rows = start_block.is_some_and(|(s, e)| {
                 e - s > crate::renderer::height_measurer::BLOCK_UNIT_MAX_ROWS
-                    && crate::renderer::float_placement::has_saved_in_front_repeat_table_geometry(table)
+                    && crate::renderer::float_placement::has_saved_in_front_repeat_table_geometry(
+                        table,
+                    )
             });
             for r in rows_to_set {
                 if r >= row_count {
                     continue;
+                }
+                if r == split_last_row && end_row < row_count && end_cut.is_empty() {
+                    if let Some((_, prefix_height)) =
+                        self.saved_two_row_span_prefix(table, r, styles)
+                    {
+                        row_heights[r] = row_heights[r].min(prefix_height);
+                        continue;
+                    }
                 }
                 let rowspan_touched = table.cells.iter().any(|c| {
                     c.row_span > 1

@@ -1157,3 +1157,58 @@ fn test_kbu1_line_start_forbidden_retraction() {
         "retraction 후 char_start 는 '다' 위치"
     );
 }
+
+#[test]
+fn saved_cell_continuation_requires_matching_line_positions_and_room() {
+    let paragraph = |vertical_pos| Paragraph {
+        text: "분만 산부인과".into(),
+        line_segs: vec![LineSeg {
+            vertical_pos,
+            segment_width: 10000,
+            line_height: 900,
+            line_spacing: 540,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut cell = crate::model::table::Cell {
+        paragraphs: vec![paragraph(14400), paragraph(0), paragraph(1440)],
+        ..Default::default()
+    };
+    let styles = ResolvedStyleSet::default();
+    let mut composed = compose_paragraph(&cell.paragraphs[1]);
+    let width = estimate_composed_line_width(&composed.lines[0], &styles);
+    assert!(preserve_saved_cell_continuation(
+        &cell,
+        1,
+        &mut composed,
+        width * 0.9,
+        &styles
+    ));
+    assert!(!preserve_saved_cell_continuation(
+        &cell,
+        1,
+        &mut composed,
+        width * 0.5,
+        &styles
+    ));
+
+    cell.paragraphs[2].line_segs[0].vertical_pos = 2880;
+    assert!(!preserve_saved_cell_continuation(
+        &cell,
+        1,
+        &mut composed,
+        width * 0.9,
+        &styles
+    ));
+
+    cell.paragraphs[2].line_segs[0].vertical_pos = 1440;
+    cell.paragraphs[2].line_segs[0].tag = LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+    assert!(!preserve_saved_cell_continuation(
+        &cell,
+        1,
+        &mut composed,
+        width * 0.9,
+        &styles
+    ));
+}

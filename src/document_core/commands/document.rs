@@ -315,7 +315,13 @@ impl DocumentCore {
                 // 본문 합성 lineseg 는 흐름 소비를 문단당 ~2.7px 팽창시켜 sijang
                 // 밀도 핀 -5쪽(302 vs 307, #2070v2)만 남기는 잉여 축으로 판정.
                 // 본문 NO_LS 텍스트 문단의 실폭 래핑은 composer recompose 가 담당한다.
-                if Self::needs_line_seg_reflow(para, include_empty) {
+                let word_body_needs_reflow = styles.word_line_factors.is_some()
+                    && para.line_segs.is_empty()
+                    && !para.line_segs_zeroed
+                    && (para.controls.is_empty()
+                        || matches!(para.controls.as_slice(), [Control::Table(table)]
+                            if crate::renderer::float_placement::word_flow_table(para, table)));
+                if Self::needs_line_seg_reflow(para, include_empty) || word_body_needs_reflow {
                     // 구멍(linesegarray 부재 — 한글이 아직 조판하지 않은 문단)과 미계산 줄(줄 1개·높이 0, 또는 파서가
                     // 빈 배열로 정규화한 전부-0 배열 `line_segs_zeroed` — 생성기·옛 판 변환본의 자리표시자)을 가른다. 뒤쪽이 하나라도 있으면 나머지 문단의 저장
                     // vpos 도 믿지 않고 구역을 재계산한다(아래 dispatch).
@@ -325,6 +331,9 @@ impl DocumentCore {
                     let margin_right = para_style.map(|s| s.margin_right).unwrap_or(0.0);
                     let available_width = (col_width - margin_left - margin_right).max(1.0);
                     reflow_line_segs(para, available_width, styles, dpi);
+                    if word_body_needs_reflow {
+                        crate::renderer::style_resolver::apply_word_body_metrics(para, styles, dpi);
+                    }
                     body_line_seg_changed = true;
                     if !is_hole {
                         ladder_untrusted = true;
@@ -498,12 +507,21 @@ impl DocumentCore {
                 // 관례 — 쪽을 걸친 문단은 꼬리 줄이 새 쪽 좌표라 그 좌표계를 잇는다), 합성이면 채운 끝.
                 let mut prev_end: Option<i32> = None;
                 for (pi, para) in section.paragraphs.iter_mut().enumerate() {
+                    // Saved Word-compatible advances include the paragraph's
+                    // after spacing before the next synthetic paragraph.
+                    let after = if styles.word_line_factors.is_some() && para.controls.is_empty() {
+                        styles.para_styles.get(para.para_shape_id as usize)
+                            .map_or(0, |style| crate::renderer::px_to_hwpunit(style.spacing_after, dpi))
+                    } else {
+                        0
+                    };
                     if !reflowed_paras.contains(&pi) {
                         if let Some(last) = para.line_segs.last() {
                             prev_end = Some(
                                 last.vertical_pos
                                     .saturating_add(last.line_height)
-                                    .saturating_add(last.line_spacing),
+                                    .saturating_add(last.line_spacing)
+                                    .saturating_add(after),
                             );
                         }
                         continue;
@@ -577,7 +595,7 @@ impl DocumentCore {
                             inner_vpos = inner_vpos.saturating_add(obj_total - seg_lh_total);
                         }
                     }
-                    prev_end = Some(inner_vpos);
+                    prev_end = Some(inner_vpos.saturating_add(after));
                 }
             }
         }

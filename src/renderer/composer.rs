@@ -87,6 +87,8 @@ pub struct InlineControl {
 pub struct ComposedParagraph {
     /// 줄별 텍스트
     pub lines: Vec<ComposedLine>,
+    /// A stored, corroborated cell continuation can use the original line despite font fallback.
+    pub(crate) fit_saved_cell_continuation: bool,
     /// 문단 스타일 ID
     pub para_style_id: u16,
     /// 인라인 컨트롤 위치 목록
@@ -321,6 +323,7 @@ pub fn compose_paragraph(para: &Paragraph) -> ComposedParagraph {
     // 각주 마커는 paragraph_layout에서 FootnoteMarker 노드로 처리 (텍스트에 삽입하지 않음)
 
     let mut composed = ComposedParagraph {
+        fit_saved_cell_continuation: false,
         lines,
         para_style_id: para.para_shape_id,
         inline_controls,
@@ -1424,6 +1427,61 @@ pub fn recompose_for_body_width(
 ) {
     restyle_fallback_runs_by_char_shapes(composed, para);
     recompose_for_cell_width(composed, para, column_inner_width_px, styles);
+}
+
+/// A reset bracketed by consecutive saved lines identifies the first line of a
+/// continuation. Its height is already accounted for by the next saved position.
+pub(crate) fn preserve_saved_cell_continuation(
+    cell: &crate::model::table::Cell,
+    index: usize,
+    composed: &mut ComposedParagraph,
+    inner_width: f64,
+    styles: &ResolvedStyleSet,
+) -> bool {
+    if index == 0 || composed.lines.len() != 1 || inner_width <= 0.0 {
+        return false;
+    }
+    let paragraph = &cell.paragraphs[index];
+    let [line] = paragraph.line_segs.as_slice() else {
+        return false;
+    };
+    if line.vertical_pos != 0
+        || line.line_height <= 0
+        || line.segment_width <= 0
+        || paragraph.text.trim().is_empty()
+        || paragraph.text.contains(['\t', '\n'])
+        || !paragraph.controls.is_empty()
+    {
+        return false;
+    }
+    let previous = &cell.paragraphs[index - 1];
+    let Some((previous_line, next_line)) = previous.line_segs.last().zip(
+        cell.paragraphs
+            .get(index + 1)
+            .and_then(|next| next.line_segs.first()),
+    ) else {
+        return false;
+    };
+    let saved = |segment: &LineSeg| segment.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0;
+    let confirmed = saved(previous_line)
+        && saved(line)
+        && saved(next_line)
+        && !previous.text.trim().is_empty()
+        && previous_line.vertical_pos > 0
+        && previous_line.segment_width == line.segment_width
+        && next_line.segment_width == line.segment_width
+        && next_line.vertical_pos > 0
+        && i64::from(next_line.vertical_pos)
+            == i64::from(line.line_height) + i64::from(line.line_spacing);
+    if !confirmed {
+        return false;
+    }
+    // Leave large overflows to the existing reflow repair. The saved positions
+    // justify correcting font fallback only while the text can fit with up to
+    // one fifth of its measured width removed.
+    let width = estimate_composed_line_width(&composed.lines[0], styles);
+    composed.fit_saved_cell_continuation = width > inner_width * 1.05 && width * 0.8 <= inner_width;
+    composed.fit_saved_cell_continuation
 }
 
 /// [#2291/#2287] 부실 저장 예외 — 기계생성 문서는 다줄 문단에도 저장 lineseg 를

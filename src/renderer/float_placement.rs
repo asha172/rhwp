@@ -20,6 +20,53 @@ pub(crate) fn is_para_topbottom_float(common: &CommonObjAttr) -> bool {
         && matches!(common.vert_rel_to, VertRelTo::Para)
 }
 
+/// Word body flow can lay out an ordinary leading table row by row before host text.
+pub(crate) fn word_flow_table(para: &Paragraph, table: &Table) -> bool {
+    para.controls.len() == 1
+        && para.char_offsets.first().is_some_and(|&offset| offset >= 8)
+        && !para.text.trim().is_empty()
+        && table.page_break == TablePageBreak::RowBreak
+        && is_para_topbottom_float(&table.common)
+        && table.common.vertical_offset == 0
+        && table.caption.is_none()
+        && table.cell_spacing == 0
+        && table.outer_margin_top == 0
+        && table.outer_margin_bottom == 0
+        && !table.cells.is_empty()
+        && table.cells.iter().all(|cell| {
+            cell.row_span == 1
+                && !cell.is_header
+                && cell.height == 0
+                && cell.text_direction == 0
+                && cell.paragraphs.iter().all(|paragraph| paragraph.controls.is_empty())
+        })
+}
+
+/// Single-column Word flow with ordinary text and optional auto-sized, leading tables.
+pub(crate) fn word_body_flow(
+    paragraphs: &[Paragraph],
+    styles: &super::style_resolver::ResolvedStyleSet,
+) -> Option<bool> {
+    use crate::model::control::Control;
+    use crate::model::paragraph::ColumnBreakType;
+
+    styles.word_line_factors.as_ref()?;
+    let has_tables = paragraphs.iter().any(|para| {
+        para.controls.iter().any(|control| matches!(control, Control::Table(_)))
+    });
+    paragraphs.iter().enumerate().all(|(index, para)| {
+        (!has_tables || index == 0 || para.column_type == ColumnBreakType::None)
+            && para.controls.iter().all(|control| match control {
+                Control::SectionDef(_) | Control::ColumnDef(_) => !has_tables || index == 0,
+                Control::Table(table) => word_flow_table(para, table),
+                _ => false,
+            })
+            && styles.para_styles.get(para.para_shape_id as usize).is_some_and(|style| {
+                !style.keep_with_next && !style.keep_lines && !style.widow_orphan
+            })
+    }).then_some(has_tables)
+}
+
 /// A RowBreak table whose stored first fragment can end within a merged row group.
 pub(crate) fn has_saved_in_front_repeat_table_geometry(table: &Table) -> bool {
     table.page_break == TablePageBreak::RowBreak

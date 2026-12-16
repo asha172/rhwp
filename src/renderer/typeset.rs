@@ -56,6 +56,7 @@ struct BlockRowScanVars {
     row_count: usize,
     cs: f64,
     can_intra_split: bool,
+    keep_cellbreak_rows: bool,
     is_continuation: bool,
     avail_for_rows: f64,
     header_overhead: f64,
@@ -1590,6 +1591,25 @@ fn stored_lineseg_rewinds_within_paragraph(table: &crate::model::table::Table) -
                 _ => false,
             })
         })
+    })
+}
+
+/// CellBreak normally defers a row until it can be laid out as a whole.
+fn cellbreak_keeps_rows_intact(table: &crate::model::table::Table) -> bool {
+    matches!(
+        table.page_break,
+        crate::model::table::TablePageBreak::CellBreak
+    ) && !table.cells.iter().any(|cell| {
+        let mut previous_vpos = None;
+        let lines = cell.paragraphs.iter().flat_map(|para| &para.line_segs);
+        for line in lines.filter(|line| !is_synthetic_line_seg(line)) {
+            // A restart may occur at a paragraph boundary within the same cell.
+            if previous_vpos.is_some_and(|previous| previous > 0 && line.vertical_pos <= 0) {
+                return true;
+            }
+            previous_vpos = Some(line.vertical_pos);
+        }
+        false
     })
 }
 
@@ -3175,6 +3195,13 @@ impl TypesetEngine {
         let layout = PageLayoutInfo::from_page_def(page_def, column_def, self.dpi);
         self.is_hwpx_source.set(is_hwpx_source);
         let col_count = column_def.column_count.max(1);
+        let word_body = if col_count == 1 {
+            crate::renderer::float_placement::word_body_flow(paragraphs, styles)
+        } else {
+            None
+        };
+        let plain_word_body = word_body == Some(false);
+        let word_table_body = word_body == Some(true);
         let default_footnote_shape = FootnoteShape::default();
         let footnote_shape = footnote_shape.unwrap_or(&default_footnote_shape);
         let footnote_separator_overhead = footnote_separator_overhead_px(footnote_shape, self.dpi);
@@ -3233,6 +3260,23 @@ impl TypesetEngine {
             .map(|(i, _)| i);
 
         for (para_idx, para) in paragraphs.iter().enumerate() {
+            if word_table_body {
+                st.ensure_page();
+                let table = measured_tables.iter().find(|table| table.para_index == para_idx);
+                if let Some(table) = table {
+                    st.pre_emitted_host_paras.insert(para_idx);
+                    Self::typeset_word_table_rows(&mut st, para_idx, table);
+                }
+                let mut formatted = self.format_paragraph(
+                    para, composed.get(para_idx), styles, Some(st.layout.body_area.width),
+                );
+                if let Some(style) = styles.para_styles.get(para.para_shape_id as usize) {
+                    formatted.spacing_before = style.spacing_before;
+                    formatted.spacing_after = style.spacing_after;
+                }
+                Self::typeset_plain_word_paragraph(&mut st, para_idx, &formatted, table.is_some());
+                continue;
+            }
             // [Task #1753] 지연 이월 표 직전에 선행 채움(prefill)으로 이미 배치된 문단 스킵.
             if st.prefilled_paras.contains(&para_idx) {
                 continue;
@@ -4081,7 +4125,9 @@ impl TypesetEngine {
             // Stage 1 진단 로그 분석으로 false positive 41건 → 1건(pi=83)으로 축소.
             // page_top_vpos 는 current_items 의 첫 item para_index 를 통해 즉시 계산
             // (TypesetState 필드 추적은 typeset_paragraph 내부 페이지 flush 와 동기 안 됨).
-            if !st.current_items.is_empty() && st.wrap_around_cs < 0 && st.col_count == 1 {
+            if !plain_word_body
+                && !st.current_items.is_empty() && st.wrap_around_cs < 0 && st.col_count == 1 {
+
                 let page_first_para_idx = st.current_items.iter().find_map(|item| match item {
                     PageItem::FullParagraph { para_index } => Some(*para_index),
                     PageItem::PartialParagraph { para_index, .. } => Some(*para_index),
@@ -4155,6 +4201,10 @@ impl TypesetEngine {
                     .unwrap_or(st.layout.body_area.width);
                 let formatted =
                     self.format_paragraph(para, composed.get(para_idx), styles, Some(col_w));
+                if plain_word_body {
+                    Self::typeset_plain_word_paragraph(&mut st, para_idx, &formatted, false);
+                    continue;
+                }
                 let is_last_in_section = para_idx + 1 == paragraphs.len();
                 // [Task #1027 Stage D] fit 직전 vpos 스냅으로 누적 drift 제거 (렌더러 정합).
                 self.vpos_snap_current_height(&mut st, para_idx, paragraphs, styles);
@@ -11676,6 +11726,100 @@ impl TypesetEngine {
     // fits + place/split: 배치 판단과 실행
     // ========================================================
 
+    fn typeset_word_table_rows(
+        st: &mut TypesetState,
+        para_index: usize,
+        table: &MeasuredTable,
+    ) {
+        let mut start_row = 0;
+        while start_row < table.row_heights.len() {
+            let mut end_row = start_row;
+            let mut height = st.current_height;
+            let available = st.available_height();
+            while let Some(row_height) = table.row_heights.get(end_row) {
+                if height + row_height > available + 1e-6
+                    && (end_row > start_row || !st.current_items.is_empty())
+                {
+                    break;
+                }
+                height += row_height;
+                end_row += 1;
+            }
+            if end_row == start_row {
+                st.advance_column_or_new_page();
+                continue;
+            }
+            st.current_items.push(PageItem::PartialTable {
+                para_index,
+                control_index: table.control_index,
+                start_row,
+                end_row,
+                is_continuation: start_row > 0,
+                start_cut: Vec::new(),
+                end_cut: Vec::new(),
+                start_cut_is_block: false,
+                end_cut_is_block: false,
+            });
+            st.current_height = height;
+            start_row = end_row;
+            if start_row < table.row_heights.len() {
+                st.advance_column_or_new_page();
+            }
+        }
+    }
+
+    fn typeset_plain_word_paragraph(
+        st: &mut TypesetState,
+        para_index: usize,
+        formatted: &FormattedParagraph,
+        has_leading_table: bool,
+    ) {
+        let line_count = formatted.line_heights.len();
+        if line_count == 0 {
+            st.current_items.push(PageItem::FullParagraph { para_index });
+            st.current_height += formatted.total_height;
+            return;
+        }
+
+        let mut start = 0;
+        while start < line_count {
+            let mut y = st.current_height;
+            if start == 0 {
+                y += formatted.spacing_before;
+            }
+            let available = st.available_height();
+            let mut end = start;
+            while end < line_count {
+                let bottom = y + formatted.line_heights[end];
+                if bottom > available + 1e-6 && (end != start || !st.current_items.is_empty()) {
+                    break;
+                }
+                y += formatted.line_advance(end);
+                end += 1;
+            }
+            if end == start {
+                st.advance_column_or_new_page();
+                continue;
+            }
+            if start == 0 && end == line_count && !has_leading_table {
+                st.current_items.push(PageItem::FullParagraph { para_index });
+            } else {
+                st.current_items.push(PageItem::PartialParagraph {
+                    para_index,
+                    start_line: start,
+                    end_line: end,
+                });
+            }
+            st.current_height = y;
+            if end < line_count {
+                st.advance_column_or_new_page();
+            } else {
+                st.current_height += formatted.spacing_after;
+            }
+            start = end;
+        }
+    }
+
     /// 문단을 현재 페이지에 배치한다.
     /// fits → place(전체) 또는 split(줄 단위) → move(다음 페이지)
     fn typeset_paragraph(
@@ -14509,6 +14653,7 @@ impl TypesetEngine {
             row_count,
             cs,
             can_intra_split,
+            keep_cellbreak_rows,
             is_continuation,
             avail_for_rows,
             header_overhead,
@@ -14956,6 +15101,18 @@ impl TypesetEngine {
                     end_row = r;
                     continue;
                 }
+                let remaining = avail_for_rows - consumed - cs_before;
+                if can_intra_split && is_continuation && remaining >= MIN_TOP_KEEP_PX {
+                    if let Some((_, prefix_height)) =
+                        layout_engine.saved_two_row_span_prefix(table, r, styles)
+                    {
+                        if prefix_height <= remaining {
+                            consumed += cs_before + prefix_height;
+                            end_row = r + 1;
+                            break;
+                        }
+                    }
+                }
                 // [#2236 진단] rowspan 행 경계 정지 — 동작 불변.
                 if std::env::var("RHWP_DIAG_SCAN").is_ok() {
                     eprintln!(
@@ -15090,7 +15247,10 @@ impl TypesetEngine {
             }
             // 행 r 이 예산 초과 — 인트라-분할 시도.
             // [Task #77] 분할 불가 행(이미지 셀 등)은 통째 배치 / 다음 페이지.
-            let splittable = can_intra_split && mt.is_row_splittable(r);
+            let row_needs_whole_band = r == cursor_row && row_total > avail_for_rows;
+            let splittable = can_intra_split
+                && mt.is_row_splittable(r)
+                && (!keep_cellbreak_rows || !row_start_cut.is_empty() || row_needs_whole_band);
             if !splittable {
                 // [#2236 진단] 분할 불가 정지 — 동작 불변.
                 if std::env::var("RHWP_DIAG_SCAN").is_ok() {
@@ -15337,9 +15497,7 @@ impl TypesetEngine {
         let declared_object_total = raw_table_ctrl_height_px(table, self.dpi)
             .unwrap_or_else(|| hwpunit_to_px(table.common.height as i32, self.dpi).max(0.0))
             + host_spacing_total;
-        let declared_empty_para_float_total = if !st.is_hwpx_source
-            && !table.common.treat_as_char
-            && is_para_topbottom_float(&table.common)
+        let empty_para_float_total = if is_para_topbottom_float(&table.common)
             && !para_has_visible_text(para)
             && matches!(
                 table.page_break,
@@ -15350,6 +15508,7 @@ impl TypesetEngine {
         } else {
             None
         };
+        let declared_empty_para_float_total = empty_para_float_total.filter(|_| !st.is_hwpx_source);
         let mut reserve_declared_table_total = false;
 
         // [Task #1046 Stage 1] 표 측정 드리프트 진단: 페이지네이터 effective_height vs
@@ -15696,7 +15855,8 @@ impl TypesetEngine {
             // 문단 **내부** 되감김만, 중첩 자손까지 재귀.
             && !stored_lineseg_rewinds_within_paragraph(table);
 
-        if let Some(declared_total) = declared_empty_para_float_total {
+        let mut saved_first_fragment_origin = None;
+        if let Some(declared_total) = empty_para_float_total {
             // 빈 host 문단의 자리차지 RowBreak 표는 렌더러가 문서에 저장된 표 선언
             // 높이를 하한으로 그린다. 저장 LineSeg가 있는 HWP5 문서는 이 선언 높이가
             // 원본 흐름 경계와 함께 쓰이므로 선언 기준으로 이월한다. LineSeg가 없는
@@ -15733,6 +15893,45 @@ impl TypesetEngine {
                 top_px + 16.0 >= st.current_height
                     && bottom_px <= available + DECLARED_FLOAT_FIT_TOLERANCE_PX
             });
+            if declared_overflows_current
+                && saved_object_bottom_fits_current
+                && table_total > available
+                && table.caption.is_none()
+                && signed_hwpunit(table.common.vertical_offset) > 0
+                && st.col_count == 1
+                && st.current_zone_y_offset == 0.0
+            {
+                if let Some(PageItem::FullParagraph { para_index }) = st.current_items.last() {
+                    let previous = &paragraphs_all[*para_index];
+                    let composed = composed_all.get(*para_index);
+                    let is_undecorated = styles.para_styles
+                        .get(previous.para_shape_id as usize)
+                        .is_some_and(|style| {
+                            use crate::model::style::{BorderLineType, HeadType};
+                            style.head_type == HeadType::None
+                                && (style.border_fill_id == 0
+                                    || styles.border_styles.get(style.border_fill_id as usize - 1)
+                                        .is_some_and(|border| {
+                                            border.borders.iter().all(|line| line.line_type == BorderLineType::None)
+                                                && border.fill_color.is_none()
+                                                && border.pattern.is_none()
+                                                && border.gradient.is_none()
+                                                && border.image_fill.is_none()
+                                        }))
+                        });
+                    if previous.text.is_empty() && previous.controls.is_empty() && is_undecorated {
+                        let blank_height = self.format_paragraph(previous, composed, styles, None).total_height;
+                        // A stored first fragment ending at the body edge can overlap
+                        // the preceding undecorated line box within its measured height.
+                        saved_first_fragment_origin = saved_span
+                            .filter(|(top, bottom)| {
+                                *top >= (st.current_height - blank_height).max(0.0)
+                                    && (available - bottom).abs() <= DECLARED_FLOAT_FIT_TOLERANCE_PX
+                            })
+                            .map(|(top, _)| (st.pages.len(), top));
+                    }
+                }
+            }
             // [#2097] 저장 앵커가 현재 흐름 위치와 정합하는데 저장 하단이 쪽 본문을
             // 넘으면, 원본 한글 레이아웃은 이월이 아니라 이 지점에서 표를 분할했다
             // (2572521 pi36: 앵커 11000HU=146.7px == cur_h, 선언 839.8px 로 하단
@@ -15761,7 +15960,8 @@ impl TypesetEngine {
             // — 한글은 이 형상(86712 pi=30: 4×3 RowBreak, saved=None, 측정 비적합
             // 980.8>971.3)을 행 분할해 현재 쪽에 머리 행들을 남긴다(p10/p11).
             // 위 주석의 원 의도("LS 없는 계열은 측정 fit 일 때만 선언 이월")와 정합.
-            if !st.current_items.is_empty()
+            if !st.is_hwpx_source
+                && !st.current_items.is_empty()
                 && declared_overflows_current
                 && !saved_object_bottom_fits_current
                 && !saved_anchor_splits_here
@@ -16019,6 +16219,7 @@ impl TypesetEngine {
         let row_count = mt.row_heights.len();
         let cs = mt.cell_spacing;
         let can_intra_split = !mt.cells.is_empty();
+        let keep_cellbreak_rows = can_intra_split && cellbreak_keeps_rows_intact(table);
         let base_available = st.base_available_height();
         // Partial table borders are rendered against the visible body area. The paginator-level
         // bottom tolerance is useful for text fit heuristics, but if row cuts spend it here the
@@ -16422,6 +16623,9 @@ impl TypesetEngine {
         let mut start_cut_is_block = false;
 
         while cursor_row < row_count {
+            let saved_first_fragment_top = saved_first_fragment_origin
+                .filter(|(page, _)| !is_continuation && *page == st.pages.len())
+                .map(|(_, top)| top);
             // 이전 분할에서 모든 콘텐츠가 소진된 행은 건너뜀.
             // [Task #1025] 블록 컷(start_cut_is_block)은 per-row(row_span==1) 컷이 아니라
             // 블록-셀 인덱스다. advance_row_cut(per-row)로 판정하면 블록 첫 행이 소진돼도
@@ -16528,6 +16732,8 @@ impl TypesetEngine {
                     0.0
                 };
                 (fresh_table_available - bottom_margin).max(0.0)
+            } else if let Some(saved_top) = saved_first_fragment_top {
+                (fresh_table_available - saved_top - caption_extra).max(0.0)
             } else if is_empty_host_column_float {
                 // out-of-flow float 은 para_start + v_off 에 배치된다(#986/#1088/#157).
                 // 같은 문단의 선행 in-flow inline(예: tac 캡션 표)이 current_height 를
@@ -16679,6 +16885,7 @@ impl TypesetEngine {
                     row_count,
                     cs,
                     can_intra_split,
+                    keep_cellbreak_rows,
                     is_continuation,
                     avail_for_rows,
                     header_overhead,
@@ -16741,6 +16948,7 @@ impl TypesetEngine {
                         row_count,
                         cs,
                         can_intra_split,
+                        keep_cellbreak_rows,
                         is_continuation,
                         avail_for_rows: reduced,
                         header_overhead,
@@ -16873,6 +17081,12 @@ impl TypesetEngine {
             }
 
             // 중간 fragment 배치
+            if !is_continuation {
+                if let Some(saved_top) = saved_first_fragment_top {
+                    st.reanchored_table_offsets
+                        .insert((para_idx, ctrl_idx), saved_top);
+                }
+            }
             st.current_items.push(PageItem::PartialTable {
                 para_index: para_idx,
                 control_index: ctrl_idx,
@@ -17853,6 +18067,37 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cellbreak_can_split_at_a_saved_cell_restart() {
+        use crate::model::table::{Cell, Table, TablePageBreak};
+
+        let paragraph_at = |vertical_pos, tag| Paragraph {
+            line_segs: vec![LineSeg {
+                vertical_pos,
+                tag,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut table = Table {
+            page_break: TablePageBreak::CellBreak,
+            cells: vec![Cell {
+                paragraphs: vec![
+                    paragraph_at(0, 0),
+                    paragraph_at(1200, 0),
+                    paragraph_at(0, LineSeg::TAG_IMPLEMENTATION_PROPERTY),
+                    paragraph_at(2400, 0),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(cellbreak_keeps_rows_intact(&table));
+
+        table.cells[0].paragraphs.push(paragraph_at(0, 0));
+        assert!(!cellbreak_keeps_rows_intact(&table));
     }
 
     #[test]
@@ -19559,6 +19804,63 @@ mod tests {
             &para, &composed, &styles, en_col_w, available, y_start, &item, 0, 900,
         );
         assert_eq!(other, first, "independent engine differs — 전역 상태 누수");
+    }
+
+    #[test]
+    fn word_layout_starts_a_paragraph_when_its_glyph_box_fits() {
+        use crate::model::document::DocInfo;
+        use crate::model::style::ParaShape;
+        use crate::renderer::style_resolver::resolve_styles;
+
+        let engine = TypesetEngine::with_default_dpi();
+        let styles = resolve_styles(
+            &DocInfo {
+                hwpx_head_tail: Some(r#"<hh:compatibleDocument targetProgram="MS_WORD"/>"#.into()),
+                para_shapes: vec![ParaShape::default()],
+                ..Default::default()
+            },
+            96.0,
+        );
+        let paragraphs: Vec<_> = [(1000, 100), (1200, 450), (600, 0)]
+            .into_iter()
+            .map(|(height, leading)| Paragraph {
+                line_segs: vec![LineSeg {
+                    line_height: height,
+                    text_height: height,
+                    line_spacing: leading,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let page_def = PageDef {
+            width: 59528,
+            height: 2400,
+            ..Default::default()
+        };
+        let result = engine.typeset_section(
+            &paragraphs,
+            &[],
+            &styles,
+            &page_def,
+            &ColumnDef::default(),
+            0,
+            &[],
+            false,
+            &std::collections::HashSet::new(),
+        );
+
+        let starts: Vec<Vec<usize>> = result
+            .pages
+            .iter()
+            .map(|page| {
+                page.column_contents
+                    .iter()
+                    .flat_map(|column| column.items.iter().map(PageItem::para_index))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(starts, [vec![0, 1], vec![2]]);
     }
 
     #[test]

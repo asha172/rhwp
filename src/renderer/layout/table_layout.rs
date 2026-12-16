@@ -1696,6 +1696,11 @@ impl LayoutEngine {
         fit_common_height: bool,
         relaxed_pad: bool,
     ) -> Vec<f64> {
+        if let Some(rows) = crate::renderer::height_measurer::word_auto_table_row_heights(
+            table, styles, self.dpi,
+        ) {
+            return rows;
+        }
         if let Some(mt) = measured_table {
             let mut rh = mt.row_heights.clone();
             rh.resize(row_count, hwpunit_to_px(400, self.dpi));
@@ -5631,7 +5636,16 @@ impl LayoutEngine {
             let mut comp = compose_paragraph(p);
             crate::renderer::composer::recompose_for_cell_width(&mut comp, p, inner_width, styles);
             // [#2291] 부실 저장(ls==1 인데 실폭 초과) 문단 재분할 — 가로쓰기 셀 한정.
-            if cell.text_direction == 0 {
+            if cell.text_direction == 0
+                && !(is_block_rowbreak
+                    && crate::renderer::composer::preserve_saved_cell_continuation(
+                        cell,
+                        pi,
+                        &mut comp,
+                        inner_width,
+                        styles,
+                    ))
+            {
                 crate::renderer::composer::recompose_stored_single_line_if_overflowing(
                     &mut comp,
                     p,
@@ -7054,7 +7068,9 @@ impl LayoutEngine {
                         j += 1;
                         continue;
                     }
-                    if rewind_internal_hard_break_orphan {
+                    if rewind_internal_hard_break_orphan
+                        && !Self::last_line_fits_before_saved_cut(&units[j - 1], u, h, avail_height)
+                    {
                         Self::rewind_rowbreak_orphan_before_hard_break(
                             table,
                             &units,
@@ -7304,15 +7320,17 @@ impl LayoutEngine {
                         j += 1;
                         continue;
                     }
-                    Self::rewind_rowbreak_orphan_before_hard_break(
-                        table,
-                        &units,
-                        start,
-                        avail_height,
-                        false,
-                        &mut j,
-                        &mut h,
-                    );
+                    if !Self::last_line_fits_before_saved_cut(&units[j - 1], u, h, avail_height) {
+                        Self::rewind_rowbreak_orphan_before_hard_break(
+                            table,
+                            &units,
+                            start,
+                            avail_height,
+                            false,
+                            &mut j,
+                            &mut h,
+                        );
+                    }
                     hit_hard_break = true;
                     break;
                 }
@@ -7731,6 +7749,22 @@ impl LayoutEngine {
         }
     }
 
+    fn last_line_fits_before_saved_cut(
+        prior: &CellUnit,
+        next: &CellUnit,
+        consumed_height: f64,
+        avail_height: f64,
+    ) -> bool {
+        // Keep the stored break between two visible lines of the same paragraph
+        // when the first line fits and the fragment is within one line of capacity.
+        prior.para_idx == next.para_idx
+            && prior.vis_start < prior.vis_end
+            && prior.vis_end == next.vis_start
+            && next.vis_start < next.vis_end
+            && consumed_height - prior.trailing_ls <= avail_height
+            && avail_height - consumed_height <= next.height
+    }
+
     fn rewind_rowbreak_orphan_before_hard_break(
         table: &crate::model::table::Table,
         units: &[CellUnit],
@@ -7816,6 +7850,61 @@ impl LayoutEngine {
         *h -= rewind_h;
         *j = rewind_to;
         true
+    }
+
+    pub(crate) fn saved_two_row_span_prefix(
+        &self,
+        table: &crate::model::table::Table,
+        row: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<(Vec<(u16, usize)>, f64)> {
+        if !matches!(
+            table.page_break,
+            crate::model::table::TablePageBreak::RowBreak
+        ) {
+            return None;
+        }
+        let mut prefixes = Vec::new();
+        let (mut min_height, mut max_height) = (f64::INFINITY, 0.0_f64);
+        for cell in table
+            .cells
+            .iter()
+            .filter(|cell| usize::from(cell.row) == row)
+        {
+            if cell.row_span != 2
+                || cell.text_direction != 0
+                || cell
+                    .paragraphs
+                    .iter()
+                    .any(|paragraph| !paragraph.controls.is_empty())
+            {
+                return None;
+            }
+            let units = self.cell_units(cell, table, styles);
+            let cut = units.iter().position(|unit| unit.hard_break_before)?;
+            if cut == 0
+                || units[cut + 1..].iter().any(|unit| unit.hard_break_before)
+                || !units[..cut]
+                    .iter()
+                    .any(|unit| Self::cell_unit_has_visible_content(cell, unit))
+                || !units[cut..]
+                    .iter()
+                    .any(|unit| Self::cell_unit_has_visible_content(cell, unit))
+            {
+                return None;
+            }
+            let (_, _, padding_top, padding_bottom) = self.resolve_cell_padding(cell, table);
+            let height = units[..cut].iter().map(|unit| unit.height).sum::<f64>()
+                - units[cut - 1].trailing_ls
+                + padding_top
+                + padding_bottom;
+            prefixes.push((cell.col, cut));
+            min_height = min_height.min(height);
+            max_height = max_height.max(height);
+        }
+
+        // Require a corroborated break in adjacent cells at the same vertical position.
+        (prefixes.len() >= 2 && max_height - min_height <= 1.0).then_some((prefixes, max_height))
     }
 
     fn row_has_prior_rowspan_cover(table: &crate::model::table::Table, row: usize) -> bool {
@@ -8929,6 +9018,7 @@ mod row_cut_tests {
 
     fn composed_text(text: &str) -> ComposedParagraph {
         ComposedParagraph {
+            fit_saved_cell_continuation: false,
             lines: vec![ComposedLine {
                 runs: vec![ComposedTextRun {
                     text: text.to_string(),
@@ -9467,6 +9557,26 @@ mod row_cut_tests {
         assert_eq!(r.end_cut, vec![2]);
         assert!(r.hit_hard_break);
         assert!(!r.fully_consumed);
+    }
+
+    #[test]
+    fn test_block_cut_keeps_a_fitting_line_before_the_saved_page_break() {
+        let engine = LayoutEngine::new(96.0);
+        let styles = ResolvedStyleSet::default();
+        let mut divided_paragraph = visible_text_para(2, 3600);
+        divided_paragraph.line_segs[1].vertical_pos = 0;
+        let table = rowbreak_table(vec![cell(
+            0,
+            0,
+            vec![visible_text_para(3, 0), divided_paragraph],
+        )]);
+
+        let first = engine.advance_row_block_cut(&table, 0, 1, &[], 66.0, &styles);
+        assert_eq!(first.end_cut, vec![4]);
+        assert!(first.hit_hard_break);
+        let second = engine.advance_row_block_cut(&table, 0, 1, &first.end_cut, 66.0, &styles);
+        assert_eq!(second.end_cut, vec![5]);
+        assert!(second.fully_consumed);
     }
 
     #[test]

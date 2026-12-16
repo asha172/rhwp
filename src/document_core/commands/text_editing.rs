@@ -11,6 +11,8 @@ use crate::model::paragraph::Paragraph;
 use crate::model::shape::{ShapeObject, TextWrap, VertRelTo};
 use crate::renderer::composer::{compose_paragraph, reflow_line_segs, ComposedParagraph};
 use crate::renderer::page_layout::PageLayoutInfo;
+use crate::renderer::pagination::PageItem;
+use crate::renderer::render_tree::{RenderNode, RenderNodeType};
 use crate::renderer::style_resolver::{resolve_styles, ResolvedStyleSet};
 
 fn recalculate_cell_paragraph_vpos(
@@ -3238,7 +3240,10 @@ impl DocumentCore {
     /// `PartialParagraph`(start_line == end_line) / 0행짜리 `PartialTable` 이 남을 수
     /// 있는데, 그 쪽에는 이 문단의 글자가 하나도 없다. 문단→쪽 조회(언어 바인딩
     /// `paragraph_pages`)가 그 자리를 시작 쪽으로 집으면 한 쪽 이른 값이 된다.
-    /// 커서/검색계는 기존 함수를 그대로 쓴다(자리 항목도 탐색 대상 — 동작 불변).
+    ///
+    /// 표와 본문을 같은 문단에 넣고 본문이 다음 쪽부터 그려지는 경우에는
+    /// 표만 그려진 선행 쪽을 문단 텍스트의 시작 쪽에서 제외한다. 텍스트가
+    /// 없는 문단이나 한 쪽에 배치된 문단은 기존 조판 결과를 사용한다.
     pub fn find_content_pages_for_paragraph(
         &self,
         section_idx: usize,
@@ -3255,15 +3260,14 @@ impl DocumentCore {
         for (sec_i, pr) in self.pagination.iter().enumerate() {
             if sec_i == section_idx {
                 let mut result = Vec::new();
+                let mut first_text_item_page = None;
                 for (local_i, page) in pr.pages.iter().enumerate() {
                     let global_page = global_offset + local_i as u32;
                     for col in &page.column_contents {
                         for item in &col.items {
                             let pi = match item {
-                                crate::renderer::pagination::PageItem::FullParagraph {
-                                    para_index,
-                                } => Some(*para_index),
-                                crate::renderer::pagination::PageItem::PartialParagraph {
+                                PageItem::FullParagraph { para_index } => Some(*para_index),
+                                PageItem::PartialParagraph {
                                     para_index,
                                     start_line,
                                     end_line,
@@ -3274,10 +3278,8 @@ impl DocumentCore {
                                         None // 0줄 자리 항목 — 이 쪽엔 내용이 없다
                                     }
                                 }
-                                crate::renderer::pagination::PageItem::Table {
-                                    para_index, ..
-                                } => Some(*para_index),
-                                crate::renderer::pagination::PageItem::PartialTable {
+                                PageItem::Table { para_index, .. } => Some(*para_index),
+                                PageItem::PartialTable {
                                     para_index,
                                     start_row,
                                     end_row,
@@ -3289,14 +3291,17 @@ impl DocumentCore {
                                         None // 0행 자리 항목
                                     }
                                 }
-                                crate::renderer::pagination::PageItem::Shape {
-                                    para_index, ..
-                                } => Some(*para_index),
-                                crate::renderer::pagination::PageItem::EndnoteSeparator {
-                                    ..
-                                } => None,
+                                PageItem::Shape { para_index, .. } => Some(*para_index),
+                                PageItem::EndnoteSeparator { .. } => None,
                             };
                             if pi == Some(para_idx) {
+                                if matches!(
+                                    item,
+                                    PageItem::FullParagraph { .. }
+                                        | PageItem::PartialParagraph { .. }
+                                ) {
+                                    first_text_item_page.get_or_insert(global_page);
+                                }
                                 if result.last() != Some(&global_page) {
                                     result.push(global_page);
                                 }
@@ -3325,6 +3330,54 @@ impl DocumentCore {
                         }
                     }
                 }
+                let paragraph = self
+                    .document
+                    .sections
+                    .get(section_idx)
+                    .and_then(|section| section.paragraphs.get(para_idx));
+                if let (Some(first_text_page), Some(first_page), Some(paragraph)) =
+                    (first_text_item_page, result.first().copied(), paragraph)
+                {
+                    if first_page < first_text_page
+                        && !paragraph.text.trim().is_empty()
+                        && paragraph.controls.iter().any(|control| {
+                            matches!(
+                                control,
+                                Control::Table(_) | Control::Shape(_) | Control::Picture(_)
+                            )
+                        })
+                    {
+                        // The renderer can paint the leading text with its table. Inspect only
+                        // the pages before and including the first separate paragraph item.
+                        let mut first_visible = None;
+                        for (index, &page) in result.iter().enumerate() {
+                            if page > first_text_page {
+                                break;
+                            }
+                            let Ok(has_text) = self.with_page_tree_cached(page, |tree| {
+                                Ok(tree.root.children.iter().any(|node| {
+                                    matches!(node.node_type, RenderNodeType::Body { .. })
+                                        && has_owned_text(
+                                            node,
+                                            section_idx,
+                                            para_idx,
+                                            &tree.root.bbox,
+                                        )
+                                }))
+                            }) else {
+                                // A failed render provides no evidence to move the paragraph.
+                                break;
+                            };
+                            if has_text {
+                                first_visible = Some(index);
+                                break;
+                            }
+                        }
+                        if let Some(index) = first_visible {
+                            result.drain(..index);
+                        }
+                    }
+                }
                 return if result.is_empty() {
                     Err(HwpError::RenderError(format!(
                         "문단 (sec={}, para={})이 페이지에 없습니다",
@@ -3340,6 +3393,37 @@ impl DocumentCore {
             "구역 인덱스 {} 범위 초과",
             section_idx
         )))
+    }
+}
+
+/// 실제 지면에서 문단의 자기 본문 글줄을 찾는다. 표 셀/텍스트 상자 등의 자체 문단
+/// 인덱스와 본문 문단 인덱스가 겹칠 수 있으므로 각각의 컨테이너 안은 조회하지 않는다.
+fn has_owned_text(
+    node: &RenderNode,
+    section_idx: usize,
+    para_idx: usize,
+    page: &crate::renderer::render_tree::BoundingBox,
+) -> bool {
+    if !node.visible {
+        return false;
+    }
+    match &node.node_type {
+        RenderNodeType::Table(_)
+        | RenderNodeType::TableCell(_)
+        | RenderNodeType::TextBox
+        | RenderNodeType::FootnoteArea => false,
+        RenderNodeType::TextRun(run) => {
+            run.section_index == Some(section_idx)
+                && run.para_index == Some(para_idx)
+                && run.cell_context.is_none()
+                && run.char_start.is_some()
+                && !run.text.trim().is_empty()
+                && node.bbox.intersects(page)
+        }
+        _ => node
+            .children
+            .iter()
+            .any(|child| has_owned_text(child, section_idx, para_idx, page)),
     }
 }
 

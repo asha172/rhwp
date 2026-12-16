@@ -3337,8 +3337,9 @@ impl LayoutEngine {
                 .iter()
                 .map(|r| r.text.chars().filter(|c| *c != '\t').count())
                 .sum();
-            let suppress_cell_overflow_spacing =
-                cell_ctx.is_some() && total_text_width > available_width * 1.15;
+            let suppress_cell_overflow_spacing = cell_ctx.is_some()
+                && !composed.fit_saved_cell_continuation
+                && total_text_width > available_width * 1.15;
 
             let (extra_word_sp, extra_char_sp, extra_dash_sp) = compute_line_extra_spacing(
                 comp_line,

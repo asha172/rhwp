@@ -501,6 +501,81 @@ pub fn stored_lineseg_declares_table_split(
     host_vpos > 0 && next_vpos > 0 && next_vpos < host_vpos && next_vpos < declared_h
 }
 
+/// An auto-sized Word table records no cell height. Its saved outer
+/// height can describe only an earlier fragment, or an unlaid-out default.
+/// Use the fitted text boxes of each row in measurement and paint.
+pub(crate) fn word_auto_table_row_heights(
+    table: &Table,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<Vec<f64>> {
+    if styles.word_line_factors.is_none()
+        || table.common.treat_as_char
+        || table.cells.is_empty()
+        || table.cells.iter().any(|cell| {
+            cell.height != 0
+                || cell.row_span != 1
+                || cell.text_direction != 0
+                || cell.row >= table.row_count
+                || cell.width == 0
+                || cell.width > i32::MAX as u32
+                || cell.paragraphs.iter().any(|para| !para.controls.is_empty())
+        })
+    {
+        return None;
+    }
+    let mut rows = vec![0.0_f64; table.row_count as usize];
+    for cell in &table.cells {
+        let pad = cell.effective_padding(&table.padding);
+        let content_width = hwpunit_to_px(
+            cell.width as i32 - i32::from(pad.left) - i32::from(pad.right),
+            dpi,
+        );
+        if content_width <= 0.0 {
+            return None;
+        }
+        let mut height = hwpunit_to_px(i32::from(pad.top) + i32::from(pad.bottom), dpi);
+        for (index, paragraph) in cell.paragraphs.iter().enumerate() {
+            let mut computed;
+            let lines = if !paragraph.line_segs.is_empty()
+                && paragraph.line_segs.iter().all(|line| {
+                    line.line_height > 0
+                        && line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                })
+            {
+                &paragraph.line_segs
+            } else {
+                computed = paragraph.clone();
+                let styles_for_para = styles.para_styles.get(paragraph.para_shape_id as usize);
+                let width = styles_for_para.map_or(content_width, |style| {
+                    (content_width - style.margin_left - style.margin_right).max(1.0)
+                });
+                crate::renderer::composer::reflow_line_segs(&mut computed, width, styles, dpi);
+                crate::renderer::style_resolver::apply_word_body_metrics(&mut computed, styles, dpi);
+                &computed.line_segs
+            };
+            height += lines.iter().enumerate().map(|(line_index, line)| {
+                let trailing = index + 1 == cell.paragraphs.len() && line_index + 1 == lines.len();
+                hwpunit_to_px(
+                    if trailing {
+                        line.line_height
+                    } else {
+                        line.line_height.saturating_add(line.line_spacing)
+                    },
+                    dpi,
+                )
+            }).sum::<f64>();
+            height += styles.para_styles.get(paragraph.para_shape_id as usize).map_or(
+                0.0,
+                |style| style.spacing_before + style.spacing_after,
+            );
+        }
+        let row = &mut rows[cell.row as usize];
+        *row = row.max(height);
+    }
+    (rows.iter().all(|height| *height > 0.0)).then_some(rows)
+}
+
 pub fn fit_measured_table_to_declared_height(
     measured: &MeasuredTable,
     table: &Table,
@@ -2169,6 +2244,12 @@ impl HeightMeasurer {
             }
         }
 
+        let word_auto_rows = word_auto_table_row_heights(table, styles, self.dpi);
+        let word_auto = word_auto_rows.is_some();
+        if let Some(rows) = word_auto_rows {
+            row_heights = rows;
+        }
+
         // 3단계: 높이가 0인 행은 기본값 적용
         for h in &mut row_heights {
             if *h <= 0.0 {
@@ -2212,7 +2293,8 @@ impl HeightMeasurer {
                 *h *= scale;
             }
             common_h
-        } else if !table.common.treat_as_char
+        } else if !word_auto
+            && !table.common.treat_as_char
             && common_h > 0.0
             && raw_table_height > 0.0
             && common_h > raw_table_height + 0.5
@@ -3189,6 +3271,46 @@ mod tests {
     use super::*;
     use crate::model::paragraph::{LineSeg, Paragraph};
     use crate::model::table::{Cell, Table};
+
+    #[test]
+    fn word_auto_table_uses_cell_line_boxes_instead_of_the_outer_height() {
+        let styles = ResolvedStyleSet {
+            word_line_factors: Some(std::sync::Arc::new(Vec::new())),
+            ..Default::default()
+        };
+        let mut table = Table {
+            row_count: 2,
+            col_count: 1,
+            common: CommonObjAttr {
+                height: 10_800,
+                ..Default::default()
+            },
+            cells: (0..2)
+                .map(|row| Cell {
+                    row,
+                    row_span: 1,
+                    col_span: 1,
+                    width: 8_000,
+                    paragraphs: vec![Paragraph {
+                        text: "항목".into(),
+                        line_segs: vec![LineSeg {
+                            line_height: 1301,
+                            text_height: 1301,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let measured = HeightMeasurer::new(DEFAULT_DPI).measure_table(&table, 0, 0, &styles);
+        assert_eq!(measured.row_heights, vec![hwpunit_to_px(1301, DEFAULT_DPI); 2]);
+
+        table.cells[1].height = 3000;
+        assert!(word_auto_table_row_heights(&table, &styles, DEFAULT_DPI).is_none());
+    }
 
     fn wide_tac_table(width: u32) -> Box<Table> {
         Box::new(Table {

@@ -190,6 +190,52 @@ pub struct DocInfo {
     pub hwpml_version: Option<String>,
 }
 
+impl DocInfo {
+    pub(crate) fn uses_word_line_metrics(&self) -> bool {
+        use crate::parser::tags::{HWPTAG_COMPATIBLE_DOCUMENT, HWPTAG_LAYOUT_COMPATIBILITY};
+        use quick_xml::{events::Event, Reader};
+
+        // In HWPX the target preset supplies the layout bit even when
+        // layoutCompatibility is empty. Read the direct children of the head tail.
+        if let Some(tail) = self.hwpx_head_tail.as_deref() {
+            let mut reader = Reader::from_str(tail);
+            let mut depth = 0usize;
+            loop {
+                match reader.read_event() {
+                    Ok(Event::Start(node) | Event::Empty(node))
+                        if depth == 0 && node.local_name().as_ref() == b"compatibleDocument" =>
+                    {
+                        return node.attributes().flatten().any(|attr| {
+                            attr.key.as_ref() == b"targetProgram" && attr.value.as_ref() == b"MS_WORD"
+                        });
+                    }
+                    Ok(Event::Start(_)) => depth += 1,
+                    Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+                    Ok(Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+
+        // HWP5 stores the compatibility target and the paragraph layout flags in
+        // separate DocInfo records. Bit 4 enables font-based line boxes.
+        let record_word = |tag, offset| {
+            let value: [u8; 4] = self
+                .extra_records
+                .iter()
+                .rev()
+                .find(|r| r.tag_id == tag)?
+                .data
+                .get(offset..offset + 4)?
+                .try_into()
+                .ok()?;
+            Some(u32::from_le_bytes(value))
+        };
+        record_word(HWPTAG_COMPATIBLE_DOCUMENT, 0) == Some(2)
+            && record_word(HWPTAG_LAYOUT_COMPATIBILITY, 4).is_some_and(|flags| flags & 0x10 != 0)
+    }
+}
+
 /// 본문의 구역 (Section)
 #[derive(Debug, Clone, Default)]
 pub struct Section {
@@ -556,6 +602,56 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_layout_hwp_requires_both_target_and_font_line_boxes() {
+        use crate::parser::tags::{HWPTAG_COMPATIBLE_DOCUMENT, HWPTAG_LAYOUT_COMPATIBILITY};
+
+        let mut info = DocInfo {
+            extra_records: vec![
+                RawRecord {
+                    tag_id: HWPTAG_COMPATIBLE_DOCUMENT,
+                    data: 2u32.to_le_bytes().to_vec(),
+                    ..Default::default()
+                },
+                RawRecord {
+                    tag_id: HWPTAG_LAYOUT_COMPATIBILITY,
+                    data: vec![0; 20],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!info.uses_word_line_metrics());
+        info.extra_records[1].data[4] = 0x10;
+        assert!(info.uses_word_line_metrics());
+        info.extra_records[0].data[0] = 1;
+        assert!(!info.uses_word_line_metrics());
+        info.extra_records[0].data[0] = 2;
+        info.extra_records[1].data.truncate(6);
+        assert!(!info.uses_word_line_metrics());
+    }
+
+    #[test]
+    fn word_layout_hwpx_requires_the_direct_word_preset() {
+        let mut info = DocInfo {
+            hwpx_head_tail: Some(
+                r#"<hh:compatibleDocument targetProgram="MS_WORD"><hh:layoutCompatibility/></hh:compatibleDocument>"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(info.uses_word_line_metrics());
+        info.hwpx_head_tail = Some(
+            r#"<hh:compatibleDocument targetProgram="HWP201X"/>"#.into(),
+        );
+        assert!(!info.uses_word_line_metrics());
+        info.hwpx_head_tail = Some(
+            r#"<hh:docOption><hh:compatibleDocument targetProgram="MS_WORD"/></hh:docOption>"#
+                .into(),
+        );
+        assert!(!info.uses_word_line_metrics());
+    }
 
     #[test]
     fn test_document_default() {

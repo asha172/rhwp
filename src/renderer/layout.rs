@@ -4323,6 +4323,13 @@ impl LayoutEngine {
         wrap_around_paras: &[super::pagination::WrapAroundPara],
         body_wide_reserved: &[(usize, f64)],
     ) -> (RenderNode, f64) {
+        let word_body = !col_content.endnote_flow
+            && zone_layout.column_areas.len() == 1
+            && super::float_placement::word_body_flow(paragraphs, styles).is_some();
+        let keep_spacing_before = self.keep_continuation_column_top_spacing_before.get();
+        if word_body {
+            self.keep_continuation_column_top_spacing_before.set(true);
+        }
         let col_node_id = tree.next_id();
         let mut col_node = RenderNode::new(
             col_node_id,
@@ -4675,7 +4682,10 @@ impl LayoutEngine {
                 None
             };
             hcursor.prev_item_content_bottom_y = prev_item_content_bottom_y;
-            if !shape_jumped && (!prev_tac_seg_applied || current_is_endnote_question_title) {
+            if !word_body
+                && !shape_jumped
+                && (!prev_tac_seg_applied || current_is_endnote_question_title)
+            {
                 // [Task #1027 Stage C] inter-item VPOS_CORR 보정을 HeightCursor 에 위임 (동작 동일).
                 // 이전 문단 overlay-shape/분할표 bypass, page/lazy base 산출, sb 차감,
                 // ≤8px 백워드 클램프를 모두 캡슐화 (Stage A/B 함수 결합). 렌더러·페이지네이터 공유.
@@ -5506,6 +5516,7 @@ impl LayoutEngine {
         // 문단 테두리/배경 연속 그룹 병합 렌더링 — #2120 추출
         self.render_para_border_groups(tree, composed, &mut col_node, styles, col_area);
 
+        self.keep_continuation_column_top_spacing_before.set(keep_spacing_before);
         (col_node, y_offset)
     }
 
@@ -7344,11 +7355,19 @@ impl LayoutEngine {
         // A host text line already represented by PartialParagraph has its own place
         // in the flow, either before the table or after all of its fragments.
         let host_pre_emitted = self.pre_emitted_host_paras.borrow().contains(&para_index);
-        let host_placed_after = host_pre_emitted
+        let word_flow_rows = host_pre_emitted
+            && styles.word_line_factors.is_some()
+            && start_cut.is_empty()
+            && end_cut.is_empty()
             && paragraphs.get(para_index).is_some_and(|para| {
                 matches!(para.controls.get(control_index), Some(Control::Table(table))
-                    if is_leading_cellbreak_table(para, table))
+                    if super::float_placement::word_flow_table(para, table))
             });
+        let host_placed_after = host_pre_emitted
+            && (word_flow_rows || paragraphs.get(para_index).is_some_and(|para| {
+                matches!(para.controls.get(control_index), Some(Control::Table(table))
+                    if is_leading_cellbreak_table(para, table))
+            }));
         let render_deferred_rowbreak_host_text_after = !host_pre_emitted
             && defer_visible_rowbreak_host_text.is_some_and(|row_count| {
                 is_continuation && end_cut.is_empty() && end_row >= row_count
@@ -7433,7 +7452,26 @@ impl LayoutEngine {
                     && matches!(t.common.vert_rel_to, crate::model::shape::VertRelTo::Para)
                     && (t.common.vertical_offset as i32) > 0
                 {
-                    para_start_y.get(&para_index).copied().unwrap_or(y_offset)
+                    let reanchored_y = if is_continuation {
+                        None
+                    } else {
+                        self.reanchored_table_offsets
+                            .borrow()
+                            .get(&(para_index, control_index))
+                            .map(|top| {
+                                let painted_bottom = col_node.children.iter().filter(|node| {
+                                    !matches!(node.node_type, RenderNodeType::TextLine(_))
+                                        || node.children.iter().any(|child| {
+                                            !matches!(&child.node_type, RenderNodeType::TextRun(run) if run.text.trim().is_empty())
+                                        })
+                                }).map(|node| node.bbox.y + node.bbox.height).fold(col_area.y, f64::max);
+                                (col_area.y + top).max(painted_bottom)
+                                    - hwpunit_to_px(t.common.vertical_offset as i32, self.dpi)
+                            })
+                    };
+                    reanchored_y
+                        .or_else(|| para_start_y.get(&para_index).copied())
+                        .unwrap_or(y_offset)
                 } else {
                     y_offset
                 }
@@ -7466,6 +7504,7 @@ impl LayoutEngine {
             pt_margin_left,
             pt_margin_right,
             pt_mt,
+            word_flow_rows,
             false,
         );
         if render_deferred_rowbreak_host_text_after {

@@ -12,6 +12,9 @@ use crate::model::style::{
 };
 use crate::model::ColorRef;
 
+mod word_compat;
+pub(crate) use word_compat::apply_word_body_metrics;
+
 /// HWP 언어 카테고리 수 (한국어, 영어, 한자, 일본어, 기타, 기호, 사용자)
 pub const LANG_COUNT: usize = 7;
 
@@ -295,6 +298,8 @@ pub struct ResolvedStyleSet {
     /// [#2070] HWP3 → HWP5 변환본 여부 (Document::is_hwp3_variant 전파).
     /// 변환본 한정 레거시 폭 규칙(전체 폭) 게이트에 사용.
     pub hwp3_variant: bool,
+    /// Line-height factors from the source font slots for Word-compatible reflow.
+    pub word_line_factors: Option<std::sync::Arc<Vec<[f64; LANG_COUNT]>>>,
 }
 
 /// DocInfo 참조 테이블을 해소된 스타일 목록으로 변환한다.
@@ -310,7 +315,11 @@ pub fn resolve_styles_with_variant(
     dpi: f64,
     is_hwp3_variant: bool,
 ) -> ResolvedStyleSet {
-    let char_styles = resolve_char_styles(doc_info, dpi);
+    let word_line_factors = word_compat::line_factors(doc_info);
+    let mut char_styles = resolve_char_styles(doc_info, dpi);
+    if word_line_factors.is_some() {
+        word_compat::restore_font_families(doc_info, &mut char_styles);
+    }
     let para_styles = resolve_para_styles_with_variant(doc_info, dpi, is_hwp3_variant);
     let border_styles = resolve_border_styles(doc_info);
     let numberings = doc_info.numberings.clone();
@@ -323,6 +332,7 @@ pub fn resolve_styles_with_variant(
         numberings,
         bullets,
         hwp3_variant: is_hwp3_variant,
+        word_line_factors,
     }
 }
 
