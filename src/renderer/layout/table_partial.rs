@@ -95,7 +95,106 @@ fn block_cut_index(
         .position(|c| c.row == cell.row && c.col == cell.col)
 }
 
+struct SavedTerminalCellPicture {
+    first_para: usize,
+    picture_para: usize,
+    top_hu: i32,
+    bottom_hu: i32,
+}
+
+fn saved_cell_picture_top(
+    para: &Paragraph,
+    picture: &crate::model::image::Picture,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<i32> {
+    let first = para.line_segs.first()?;
+    let before = styles.para_styles.get(para.para_shape_id as usize)?.spacing_before;
+    first
+        .vertical_pos
+        .checked_add(picture.common.vertical_offset as i32)?
+        .checked_sub(crate::renderer::px_to_hwpunit(before, dpi))
+}
+
 impl LayoutEngine {
+    fn saved_terminal_cell_picture(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        styles: &ResolvedStyleSet,
+        start: usize,
+        end: usize,
+    ) -> Option<SavedTerminalCellPicture> {
+        let cut = self.saved_cell_cut_paragraphs(cell, table, styles, start, end)?;
+        let paras = &cell.paragraphs;
+        let tail = cut.end.checked_sub(1)?;
+        let previous = cut.start
+            + paras.get(cut.start..tail)?.iter().rposition(|p| !p.controls.is_empty())?;
+        let [Control::Picture(before)] = paras[previous].controls.as_slice() else {
+            return None;
+        };
+        let [Control::Picture(picture)] = paras[tail].controls.as_slice() else {
+            return None;
+        };
+        let start_line = paras[cut.start].line_segs.first()?;
+        let next = paras.get(cut.end)?;
+        let restart = next.line_segs.first()?;
+        let next_before = styles.para_styles.get(next.para_shape_id as usize)?.spacing_before;
+        let native_line = |line: &LineSeg| {
+            line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 && line.line_height > 0
+        };
+        if !native_line(start_line)
+            || !native_line(restart)
+            || !next.controls.is_empty()
+            || next.text.trim().is_empty()
+            || start_line.vertical_pos <= 0
+            || restart.vertical_pos != start_line.vertical_pos
+            || restart.vertical_pos != crate::renderer::px_to_hwpunit(next_before, self.dpi)
+            || [before, picture].into_iter().any(|pic| {
+                !super::is_para_topbottom_float(&pic.common)
+                    || !pic.common.flow_with_text
+                    || pic.common.allow_overlap
+                    || pic.common.margin.top != 0
+                    || pic.common.margin.bottom != 0
+                    || (pic.common.vertical_offset as i32) < 0
+                    || pic.caption.is_some()
+                    || pic.shape_attr.rotation_angle != 0
+            })
+        {
+            return None;
+        }
+
+        // The first picture closes at its following stored line. The final host
+        // closes at its picture top, then the accepted cut starts a new page.
+        let first_para = previous + 1;
+        let first = paras[first_para].line_segs.first()?;
+        let before_bottom = saved_cell_picture_top(&paras[previous], before, styles, self.dpi)?
+            .checked_add(i32::try_from(before.common.height).ok()?)?;
+        let top = saved_cell_picture_top(&paras[tail], picture, styles, self.dpi)?;
+        let bottom = top.checked_add(i32::try_from(picture.common.height).ok()?)?;
+        let last = paras[tail].line_segs.last()?;
+        if before_bottom != first.vertical_pos
+            || top != last.vertical_pos.checked_add(last.line_height)?.checked_add(last.line_spacing)?
+            || bottom <= top
+        {
+            return None;
+        }
+
+        let mut bottom_of_line = before_bottom;
+        for line in paras[first_para..=tail].iter().flat_map(|p| &p.line_segs) {
+            if !native_line(line) || line.vertical_pos < bottom_of_line {
+                return None;
+            }
+            bottom_of_line = line.vertical_pos.checked_add(line.line_height)?;
+        }
+        (bottom_of_line <= top).then_some(SavedTerminalCellPicture {
+            first_para,
+            picture_para: tail,
+            top_hu: top,
+            bottom_hu: bottom,
+        })
+    }
+
     fn saved_bottom_caption_fits_gap(
         &self,
         table: &crate::model::table::Table,
@@ -168,6 +267,7 @@ impl LayoutEngine {
         row_count: usize,
         table_x: f64,
         table_y: f64,
+        column_top: f64,
         column_bottom: f64,
         row_heights: &[f64],
         resolved_row_heights: &[f64],
@@ -746,7 +846,26 @@ impl LayoutEngine {
             let saved_picture_wrapper_continuation = cut_units.is_some_and(|(start, end)| {
                 self.is_saved_picture_wrapper_continuation(table, cell, styles, start, end)
             });
-            let picture_run_uses_saved_line_origin = cut_units.is_some_and(|(start, _)| start > 0)
+            let table_offset = hwpunit_to_px(table.common.vertical_offset as i32, self.dpi);
+            let carried_first_picture_fragment = cut_units
+                .is_some_and(|(start, end)| start == 0 && end != usize::MAX)
+                && !is_continuation
+                && table.caption.is_none()
+                && table_offset > 0.0
+                && (table_y - column_top - table_offset).abs() <= 0.5
+                && paragraphs
+                    .get(para_index)
+                    .and_then(|para| para.line_segs.first())
+                    .is_some_and(|line| {
+                        line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                            && line.vertical_pos > 0
+                            && hwpunit_to_px(
+                                line.vertical_pos.saturating_add(table.common.height as i32),
+                                self.dpi,
+                            ) > column_bottom - column_top
+                    });
+            let picture_run_uses_saved_line_origin =
+                (cut_units.is_some_and(|(start, _)| start > 0) || carried_first_picture_fragment)
                 && table.row_count == 1
                 && table.col_count == 1
                 && super::is_para_topbottom_float(&table.common)
@@ -773,8 +892,24 @@ impl LayoutEngine {
                         }
                     }).take(2).count() == 2
                 }));
-            let stored_picture_origin_y =
-                text_y_start + hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi);
+            // A first fragment carried past its old host starts at the column
+            // origin for saved pictures, even if the table frame retains its offset.
+            let stored_picture_origin_y = if carried_first_picture_fragment {
+                column_top + pad_top
+            } else {
+                text_y_start
+            } + hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi);
+            let saved_terminal_picture = cut_units
+                .filter(|(start, _)| {
+                    *start > 0 && picture_run_uses_saved_line_origin && last_in_column && is_split_end_row
+                })
+                .and_then(|(start, end)| {
+                    self.saved_terminal_cell_picture(table, cell, styles, start, end)
+                })
+                .filter(|tail| {
+                    stored_picture_origin_y + hwpunit_to_px(tail.bottom_hu, self.dpi) + pad_bottom
+                        <= column_bottom
+                });
             for (cp_idx, (composed, para)) in composed_paras
                 .iter()
                 .zip(cell.paragraphs.iter())
@@ -810,7 +945,11 @@ impl LayoutEngine {
                     continue;
                 }
 
-                if saved_picture_wrapper_continuation {
+                if saved_picture_wrapper_continuation
+                    || saved_terminal_picture.as_ref().is_some_and(|tail| {
+                        (tail.first_para..=tail.picture_para).contains(&cp_idx)
+                    })
+                {
                     if let Some(seg) = para.line_segs.get(start_line) {
                         let spacing_before = styles.para_styles.get(para.para_shape_id as usize)
                             .map_or(0.0, |style| style.spacing_before);
@@ -1258,7 +1397,14 @@ impl LayoutEngine {
                                     } else {
                                         pic_y
                                     };
-                                    let stored_picture_y = if picture_run_uses_saved_line_origin
+                                    let terminal_y = saved_terminal_picture
+                                        .as_ref()
+                                        .filter(|tail| tail.picture_para == cp_idx)
+                                        .map(|tail| stored_picture_origin_y
+                                            + hwpunit_to_px(tail.top_hu, self.dpi));
+                                    let stored_picture_y = if terminal_y.is_some() {
+                                        terminal_y
+                                    } else if picture_run_uses_saved_line_origin
                                         && visible_non_inline_controls
                                         && top_and_bottom_para
                                         && pic.common.flow_with_text
@@ -1338,6 +1484,11 @@ impl LayoutEngine {
                                             Some(ctrl_idx),
                                             Some(&cell_context),
                                         );
+                                    }
+                                    if terminal_y.is_some() {
+                                        let bottom = pic_area.y + pic_area.height + pad_bottom;
+                                        cell_node.bbox.height = cell_node.bbox.height
+                                            .max(bottom - cell_node.bbox.y);
                                     }
                                     if matches!(
                                         pic.common.text_wrap,
@@ -2600,6 +2751,7 @@ impl LayoutEngine {
             row_count,
             table_x,
             table_y,
+            col_area.y,
             col_area.y + col_area.height,
             &row_heights,
             &resolved_row_heights,

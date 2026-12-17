@@ -7215,6 +7215,28 @@ impl LayoutEngine {
             .filter(|seg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
     }
 
+    /// Complete saved paragraphs between this cut's opening and its next page reset.
+    pub(super) fn saved_cell_cut_paragraphs(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        start: usize,
+        end: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let units = self.cell_units(cell, table, styles);
+        let cut = units.get(start..end)?;
+        let first = cut.first()?;
+        let last = cut.last()?;
+        let next = units.get(end)?;
+        (first.vis_start == 0
+            && next.vis_start == 0
+            && next.para_idx == last.para_idx + 1
+            && next.hard_break_before
+            && cut.iter().skip(1).all(|unit| !unit.hard_break_before))
+        .then_some(first.para_idx..next.para_idx)
+    }
+
     fn saved_plain_float_cut_height(
         &self,
         table: &crate::model::table::Table,
