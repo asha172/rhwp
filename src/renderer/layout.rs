@@ -569,6 +569,8 @@ pub struct CellContext {
 struct TableControlOut {
     y_offset: f64,
     tac_seg_applied: bool,
+    /// 실제로 그린 표 높이(px)
+    drawn_height: f64,
     para_float_lane_info: Option<(f64, f64, f64, f64, f64)>,
     early_return: Option<(f64, bool)>,
 }
@@ -1104,6 +1106,15 @@ impl NumberingState {
         // 현재 수준 증가
         self.counters[level] += 1;
 
+        // 한 단계를 건너뛴 번호(3. 다음에 바로 3.1.1)는 건너뛴 단계도 1 을 쓴 것으로 센다.
+        // 안 세면 그다음 그 단계 번호가 또 3.1 이 된다 (한글: 3.2)
+        // 맨 위 단계가 아직 안 나온 문서는 한글 자료가 없어 종전대로 둔다
+        if self.counters[0] > 0 {
+            for c in &mut self.counters[..level] {
+                *c = (*c).max(1);
+            }
+        }
+
         // 하위 수준 리셋
         for i in (level + 1)..7 {
             self.counters[i] = 0;
@@ -1509,6 +1520,7 @@ mod text_measurement;
 mod utils;
 
 pub(crate) use paragraph_layout::ensure_min_baseline;
+pub(crate) use paragraph_layout::{assign_list_markers, list_marker_insets};
 pub(crate) use table_layout::border_style_has_diagonal;
 pub(crate) use text_measurement::{
     compute_char_positions, estimate_text_width, estimate_text_width_unrounded,
@@ -6231,6 +6243,7 @@ impl LayoutEngine {
             control_index,
         } = v;
         let mut tac_seg_applied = false;
+        let mut drawn_table_height = 0.0f64;
         let mut para_float_lane_info: Option<(f64, f64, f64, f64, f64)> = None;
         if let Some(Control::Table(t)) = para.controls.get(control_index) {
             let raw_mt = measured_tables
@@ -6254,7 +6267,12 @@ impl LayoutEngine {
                     // typeset 과 **같은 두 조건**: 저장이 분할을 증언 + 컷/측정 행높이 일치.
                     let cut_consistent =
                         self.cut_rows_match_measured(t, &measured.row_heights, styles);
-                    let block_shrink = shrunk && declared_split_by_stored && cut_consistent;
+                    let block_shrink = shrunk
+                        && (declared_split_by_stored
+                            || crate::renderer::height_measurer::declared_height_is_first_fragment(
+                                measured, para, t, self.dpi,
+                            ))
+                        && cut_consistent;
                     if std::env::var("RHWP_DIAG_FITDOWN").is_ok() && shrunk {
                         eprintln!(
                             "DIAG_FITDOWN[layout] pi={} ci={} mt_sum={:.1} fitted_sum={:.1} \
@@ -6402,6 +6420,7 @@ impl LayoutEngine {
                 .map(|m| m.total_height)
                 .filter(|h| *h > 0.0)
                 .unwrap_or_else(|| hwpunit_to_px(t.common.height as i32, self.dpi));
+            drawn_table_height = table_visual_height;
             let tac_receipt_seal_line = if is_tac && inline_pos.is_none() {
                 tac_receipt_filler_prefix(
                     para,
@@ -6844,10 +6863,17 @@ impl LayoutEngine {
                     {
                         let gap = next_seg.vertical_pos - (seg.vertical_pos + seg.line_height);
                         y_offset += hwpunit_to_px(gap, self.dpi);
+                    } else if para.line_segs.is_empty() {
+                        y_offset += crate::renderer::tac_object_leading(
+                            para,
+                            styles,
+                            styles.para_styles.get(para.para_shape_id as usize),
+                        );
                     }
                     return TableControlOut {
                         y_offset,
                         tac_seg_applied,
+                        drawn_height: 0.0,
                         para_float_lane_info,
                         early_return: Some((y_offset, true)),
                     };
@@ -6933,6 +6959,7 @@ impl LayoutEngine {
         TableControlOut {
             y_offset,
             tac_seg_applied,
+            drawn_height: drawn_table_height,
             para_float_lane_info,
             early_return: None,
         }
@@ -7231,6 +7258,22 @@ impl LayoutEngine {
                     lanes.max_bottom()
                 };
                 y_offset = global_y_before.max(lane_flow_bottom);
+                if is_current_empty_para_float && para.line_segs.is_empty() && para.text.is_empty()
+                {
+                    if let Some(Control::Table(t)) = para.controls.get(control_index) {
+                        // 쪽 채우기와 같은 값: 문단 위 + 세로 위치 + 표 바깥 여백 위아래 + 표 높이
+                        y_offset = global_y_before.max(
+                            global_y_before
+                                + (raw_top - para_y_for_table).max(0.0)
+                                + hwpunit_to_px(
+                                    i32::from(t.outer_margin_top)
+                                        + i32::from(t.outer_margin_bottom),
+                                    self.dpi,
+                                )
+                                + table_ctl_out.drawn_height,
+                        );
+                    }
+                }
             }
             if tac_seg_applied {
                 // [hwpdf cycle#3 — 폴백 한정] control_index 는 컨트롤 배열 인덱스지 줄
@@ -7266,6 +7309,14 @@ impl LayoutEngine {
                 // 하며, om_top 선가산분·om_bottom 후가산(#521)을 겹치면 om 상하합
                 // (1704HU=22.7px)만큼 후속 본문이 밀려 단 하단이 절단된다.
                 let mut stored_lh_covers_om = false;
+                if para.line_segs.is_empty() && only_invisible_before_tac {
+                    // 줄 기록이 없으면 글자 크기로 정한 줄 간격을 더한다 (쪽 채우기와 같은 값)
+                    y_offset += crate::renderer::tac_object_leading(
+                        para,
+                        styles,
+                        styles.para_styles.get(para.para_shape_id as usize),
+                    );
+                }
                 if let Some(seg) = host_seg {
                     if seg.line_spacing > 0 {
                         y_offset += hwpunit_to_px(seg.line_spacing, self.dpi);

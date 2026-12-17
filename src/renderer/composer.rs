@@ -1466,7 +1466,88 @@ pub fn recompose_for_body_width(
     styles: &ResolvedStyleSet,
 ) {
     restyle_fallback_runs_by_char_shapes(composed, para);
-    recompose_for_cell_width(composed, para, column_inner_width_px, styles);
+    let widths = body_line_widths(composed, para, column_inner_width_px, styles);
+    recompose_for_line_widths(composed, para, column_inner_width_px, widths, styles);
+    raise_lines_to_inline_objects(composed, para, styles);
+}
+
+/// 줄 기록이 없는 본문 문단에서 글자처럼 놓인 그림·도형이 든 줄은 개체 높이만큼 높다.
+/// 한글 저장값과 같은 꼴(줄 높이 = 개체 높이, 줄 간격 = 글자 크기 기준)로 맞춘다.
+fn raise_lines_to_inline_objects(
+    composed: &mut ComposedParagraph,
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+) {
+    use crate::model::control::Control;
+    if !para.line_segs.is_empty() || styles.hwp3_variant || composed.tac_controls.is_empty() {
+        return;
+    }
+    let gap = crate::renderer::px_to_hwpunit(
+        crate::renderer::tac_object_leading(
+            para,
+            styles,
+            styles.para_styles.get(para.para_shape_id as usize),
+        ),
+        crate::renderer::DEFAULT_DPI,
+    );
+    let count = composed.lines.len();
+    for i in 0..count {
+        let start = composed.lines[i].char_start;
+        let end = if i + 1 < count {
+            composed.lines[i + 1].char_start
+        } else {
+            usize::MAX
+        };
+        let height = composed
+            .tac_controls
+            .iter()
+            .filter(|(pos, _, _)| *pos >= start && *pos < end)
+            .filter_map(|(_, _, ci)| match para.controls.get(*ci)? {
+                Control::Picture(p) => Some(
+                    (p.common.height as i32)
+                        .saturating_add(p.common.margin.top as i32 + p.common.margin.bottom as i32),
+                ),
+                Control::Shape(s) => {
+                    let c = s.common();
+                    Some(
+                        (c.height as i32)
+                            .saturating_add(c.margin.top as i32 + c.margin.bottom as i32),
+                    )
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let line = &mut composed.lines[i];
+        if height > line.line_height.max(1) && height < 100_000 {
+            let fs = crate::renderer::composed_line_max_font_size(line, para, styles);
+            if crate::renderer::hwpunit_to_px(height, crate::renderer::DEFAULT_DPI) > fs {
+                line.line_height = height;
+                line.line_spacing = gap;
+                line.baseline_distance = (height as f64 * 0.85).round() as i32;
+            }
+        }
+    }
+}
+
+/// 본문 문단의 (첫 줄, 이어지는 줄) 폭 — 들여쓰기·내어쓰기와 자동 번호 폭을 뺀다.
+/// 받은 폭은 이미 좌우 여백을 뺀 값이다.
+fn body_line_widths(
+    composed: &ComposedParagraph,
+    para: &Paragraph,
+    inner_width_px: f64,
+    styles: &ResolvedStyleSet,
+) -> Option<(f64, f64)> {
+    if styles.hwp3_variant || is_hwp3_hwp5_missing_lineseg_legacy_bullet(para, composed, styles) {
+        return None;
+    }
+    let style = styles.para_styles.get(para.para_shape_id as usize)?;
+    let (first, rest) =
+        crate::renderer::layout::list_marker_insets(para, styles).unwrap_or((0.0, 0.0));
+    Some((
+        (inner_width_px - style.indent.max(0.0) - first).max(0.0),
+        (inner_width_px - (-style.indent).max(0.0) - rest).max(0.0),
+    ))
 }
 
 /// A reset bracketed by consecutive saved lines identifies the first line of a
@@ -1566,6 +1647,16 @@ pub fn recompose_for_cell_width(
     cell_inner_width_px: f64,
     styles: &ResolvedStyleSet,
 ) {
+    recompose_for_line_widths(composed, para, cell_inner_width_px, None, styles);
+}
+
+fn recompose_for_line_widths(
+    composed: &mut ComposedParagraph,
+    para: &Paragraph,
+    cell_inner_width_px: f64,
+    line_widths: Option<(f64, f64)>,
+    styles: &ResolvedStyleSet,
+) {
     let has_synthetic_line_segs = !para.line_segs.is_empty()
         && para
             .line_segs
@@ -1615,6 +1706,7 @@ pub fn recompose_for_cell_width(
             }
         })
         .unwrap_or((cell_inner_width_px, cell_inner_width_px));
+    let (first_width_px, cont_width_px) = line_widths.unwrap_or((first_width_px, cont_width_px));
     let text_width_px = first_width_px.max(cont_width_px);
     if text_width_px <= 0.0 {
         return;

@@ -1360,6 +1360,18 @@ fn test_numbering_state_promote_recalculation() {
     assert_eq!(c3[1], 1); // level 1 = 1 → "1)" (리셋되었으므로)
 }
 
+/// 3. 다음에 바로 3.1.1 이 나오면 건너뛴 3.1 도 쓴 것으로 세어 다음은 3.2 다 (한글 PDF 6곳)
+#[test]
+fn numbering_counts_a_skipped_heading_level() {
+    let mut state = NumberingState::default();
+    for _ in 0..3 {
+        state.advance(1, 0, None);
+    }
+    assert_eq!(state.advance(1, 2, None)[..3], [3, 1, 1]);
+    assert_eq!(state.advance(1, 1, None)[..3], [3, 2, 0]);
+    assert_eq!(state.advance(1, 2, None)[..3], [3, 2, 1]);
+}
+
 #[test]
 fn test_numbering_state_different_numbering_id_resets() {
     use crate::model::paragraph::NumberingRestart;

@@ -60,6 +60,20 @@ pub struct Paragraph {
     /// None = 앞 번호 목록에 이어 (기본)
     /// Some(NumberingRestart) = 이전 번호 이어 / 새 번호 시작
     pub numbering_restart: Option<NumberingRestart>,
+    /// 자동 번호·글머리표의 글과 문단 머리 속성 (파일에 실리지 않는 계산값 — 줄 채움이 이 폭을 뺀다).
+    pub list_marker: Option<ListMarker>,
+}
+
+/// 문단 머리(자동 번호·글머리표)의 글과 속성. 상류 v0.8.7 `NumberingMarker`·`MarkerHead` (#7418·#7436) 이식.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ListMarker {
+    pub text: String,
+    /// bit0-1 정렬, bit3 자동 내어쓰기, bit4 본문과의 거리 단위(0 글자 크기 비율 · 1 HWPUNIT)
+    pub attr: u32,
+    pub width_adjust: i16,
+    pub text_distance: i16,
+    pub char_shape_id: u32,
+    pub bullet: bool,
 }
 
 /// 문단 번호 시작 방식
@@ -925,6 +939,7 @@ impl Paragraph {
             has_para_text: new_has_para_text,
             tab_extended: Vec::new(),
             numbering_restart: None,
+            list_marker: None,
         }
     }
 

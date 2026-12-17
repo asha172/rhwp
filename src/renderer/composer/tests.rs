@@ -832,6 +832,71 @@ fn test_reflow_condense_shrinks_measured_space_width() {
     assert_eq!(para.line_segs.len(), 1);
 }
 
+/// 공백을 조여 들어가는 낱말은 줄에 남은 자리가 좁아도 같은 줄에 둔다
+/// (english.hwp 한글 PDF: 공백 8px → 7.2px 로 조여 "used" 를 첫 줄에 넣음)
+#[test]
+fn test_reflow_condense_pulls_next_word_into_a_tight_line() {
+    let mut styles = make_styles_with_font_size(10.0);
+    styles.para_styles[0].condense_min_space = 20;
+    let text = "AA AA AA AA AA AA";
+    let mut para = Paragraph {
+        text: text.to_string(),
+        char_offsets: (0..text.len() as u32).collect(),
+        char_count: text.len() as u32 + 1,
+        char_shapes: vec![CharShapeRef {
+            start_pos: 0,
+            char_shape_id: 0,
+        }],
+        ..Default::default()
+    };
+    // 자연 폭 85px, 공백 5개를 20%씩 조이면 80px
+    reflow_line_segs(&mut para, 80.0, &styles, 96.0);
+    assert_eq!(para.line_segs.len(), 1);
+    reflow_line_segs(&mut para, 79.0, &styles, 96.0);
+    assert_eq!(para.line_segs.len(), 2);
+}
+
+/// 자동 번호가 차지하는 폭만큼 줄에 들어가는 글이 준다. 자동 내어쓰기면 이어지는 줄도 같다
+#[test]
+fn list_marker_width_is_taken_out_of_the_line() {
+    use crate::model::paragraph::ListMarker;
+    let styles = make_styles_with_font_size(10.0);
+    let text = "가나다라마바사아자차";
+    let para = |marker: Option<ListMarker>| Paragraph {
+        text: text.to_string(),
+        char_offsets: (0..10).collect(),
+        char_count: 11,
+        char_shapes: vec![CharShapeRef {
+            start_pos: 0,
+            char_shape_id: 0,
+        }],
+        list_marker: marker,
+        ..Default::default()
+    };
+    let marker = |attr: u32| ListMarker {
+        text: "1.".to_string(),
+        attr,
+        text_distance: 50,
+        char_shape_id: u32::MAX,
+        ..Default::default()
+    };
+    let hanging = para(Some(marker(1 << 3)));
+    let (first, rest) = crate::renderer::layout::list_marker_insets(&hanging, &styles).unwrap();
+    assert!(first > 5.0 && first == rest, "{first} {rest}");
+    let (first, rest) =
+        crate::renderer::layout::list_marker_insets(&para(Some(marker(0))), &styles).unwrap();
+    assert!(first > 5.0 && rest == 0.0, "{first} {rest}");
+
+    // 100px 에 글자 10개가 꼭 맞는다 — 번호가 있으면 다음 줄로 넘어간다
+    let lines = |p: &Paragraph| {
+        let mut composed = compose_paragraph(p);
+        recompose_for_body_width(&mut composed, p, 100.0, &styles);
+        composed.lines.len()
+    };
+    assert_eq!(lines(&para(None)), 1);
+    assert_eq!(lines(&hanging), 2);
+}
+
 /// 강제 줄 바꿈: \n에서 즉시 줄 바꿈
 #[test]
 fn test_reflow_forced_line_break() {

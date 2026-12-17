@@ -593,22 +593,6 @@ fn condensed_line_width_hwp(width_hwp: i32, space_savings_hwp: i32) -> i32 {
     width_hwp - space_savings_hwp
 }
 
-fn condense_fit_can_pull_next_token(
-    current_width_hwp: i32,
-    current_space_savings_hwp: i32,
-    effective_width_hwp: i32,
-    max_font_size: f64,
-) -> bool {
-    let current_condensed_width =
-        condensed_line_width_hwp(current_width_hwp, current_space_savings_hwp);
-    let remaining_hwp = effective_width_hwp - current_condensed_width;
-    // Hancom uses condense to rescue a line that still has a meaningful
-    // natural gap, but it does not pull the next word into an already tight
-    // line. The p03 PDF preface is sensitive to that distinction.
-    let min_remaining_hwp = to_hwp((max_font_size * 2.5).max(20.0));
-    remaining_hwp >= min_remaining_hwp
-}
-
 /// 토큰을 줄에 배치하는 Greedy 알고리즘
 /// 한컴과 동일한 결과를 위해 HWPUNIT 정수로 폭을 누적한다.
 fn fill_lines(
@@ -794,16 +778,6 @@ fn fill_lines(
                 let natural_candidate = lw + w_hwp;
                 let condensed_candidate =
                     condensed_line_width_hwp(natural_candidate, line_space_savings);
-                let needs_condense_to_fit = natural_candidate
-                    > effective_width + LINE_BREAK_TOLERANCE
-                    && condensed_candidate <= effective_width + LINE_BREAK_TOLERANCE;
-                let condense_pull_allowed = !needs_condense_to_fit
-                    || condense_fit_can_pull_next_token(
-                        lw,
-                        line_space_savings,
-                        effective_width,
-                        *max_font_size,
-                    );
                 // Word-compatible sentence punctuation may extend past the
                 // right margin when its starting point still fits inside.
                 let dangling_sentence_punctuation = word_line_metrics
@@ -813,8 +787,7 @@ fn fill_lines(
                     && condensed_line_width_hwp(lw, line_space_savings)
                         <= effective_width + LINE_BREAK_TOLERANCE;
                 if !dangling_sentence_punctuation
-                    && (condensed_candidate > effective_width + LINE_BREAK_TOLERANCE
-                        || !condense_pull_allowed)
+                    && condensed_candidate > effective_width + LINE_BREAK_TOLERANCE
                 {
                     if *start_idx > line_start_idx {
                         if let Some(_) = last_break_token_idx {
@@ -1200,6 +1173,15 @@ pub(crate) fn reflow_line_segs(
     // 문단 스타일에서 들여쓰기 및 줄 나눔 설정 조회
     let para_style = styles.para_styles.get(para.para_shape_id as usize);
     let indent_px = para_style.map(|s| s.indent).unwrap_or(0.0);
+    // 자동 번호 폭을 뺀 줄 채움 상자 (상류 `ListMarkerGeometry::breaker_box`)
+    let (available_width_px, indent_px) = crate::renderer::layout::list_marker_insets(para, styles)
+        .map_or((available_width_px, indent_px), |(first, rest)| {
+            let (first, rest) = (indent_px.max(0.0) + first, (-indent_px).max(0.0) + rest);
+            (
+                (available_width_px - first.min(rest)).max(0.0),
+                first - rest,
+            )
+        });
     let english_break_unit = para_style.map(|s| s.english_break_unit).unwrap_or(0);
     let korean_break_unit = para_style.map(|s| s.korean_break_unit).unwrap_or(0);
     let condense_min_space = para_style.map(|s| s.condense_min_space).unwrap_or(0);

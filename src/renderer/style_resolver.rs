@@ -691,9 +691,14 @@ fn resolve_ttf_font(name: &str) -> Option<&'static str> {
         "Malgun Gothic" => Some("맑은 고딕"),
         "HY그래픽M" => Some("HY그래픽"),
         "SPOQAHANSANS" => Some("SpoqaHanSans"),
-        // 한컴 체인: 한컴바탕→함초롬바탕, 한컴돋움→함초롬돋움
-        "한컴바탕" => Some("함초롬바탕"),
-        "한컴돋움" => Some("함초롬돋움"),
+        // [#2279] 한컴바탕/한컴돋움은 함초롬 계열로 치환하지 않는다.
+        // TTF name table 실측: 한컴바탕 = Haansoft Batang(HBATANG.TTF),
+        // 한컴돋움 = Haansoft Dotum(HDOTUM.TTF) — 함초롬(HCR)과 별개 폰트로
+        // 메트릭이 다르다 ('*' 0.583 vs 0.498em, 한글 음절 1.0 vs 0.97em).
+        // 종전 치환은 한컴돋움 문서의 폭 측정을 HCR Dotum 메트릭으로 보내
+        // 줄수 ±1 오차를 만들었다 (한글 PDF 실측: '*' 0.583em, 음절 1.0em).
+        // 메트릭은 font_metrics_data::resolve_metric_alias 가 Haansoft 엔트리로
+        // 연결하고, SVG 렌더 폴백 체인(svg.rs)은 한컴* 이름을 직접 처리한다.
         // 영어(1) 전용 TTF 치환 (webhwp lang=1)
         "MS Sans Serif" => Some("함초롬돋움"),
         "Tahoma" => Some("함초롬돋움"),
@@ -867,8 +872,8 @@ fn resolve_single_para_style(
         margin_left: hwpunit_to_px(ps.margin_left, dpi) / variant_div,
         margin_right: hwpunit_to_px(ps.margin_right, dpi) / variant_div,
         indent: hwpunit_to_px(ps.indent, dpi) / variant_div,
-        spacing_before: hwpunit_to_px(ps.spacing_before, dpi) / variant_div,
-        spacing_after: hwpunit_to_px(ps.spacing_after, dpi) / variant_div,
+        spacing_before: para_gap_px(ps.spacing_before, dpi, variant_div),
+        spacing_after: para_gap_px(ps.spacing_after, dpi, variant_div),
         head_type: ps.head_type,
         para_level: ps.para_level,
         numbering_id: ps.numbering_id,
@@ -996,6 +1001,15 @@ fn image_fill_effect(effect: u8) -> ImageEffect {
         3 => ImageEffect::Pattern8x8,
         _ => ImageEffect::RealPic,
     }
+}
+
+/// 문단 위·아래 간격(px). 끝 자리가 1인 값은 HWPUNIT 이 아니라 글자 단위다 —
+/// 33670: 161(=80) 을 한글은 11pt·12pt 문단 모두 400 HWPUNIT 으로 벌린다.
+fn para_gap_px(raw: i32, dpi: f64, div: f64) -> f64 {
+    if raw > 0 && raw & 1 == 1 {
+        return hwpunit_to_px((raw >> 1) * 5, dpi);
+    }
+    hwpunit_to_px(raw, dpi) / div
 }
 
 #[cfg(test)]
@@ -1448,5 +1462,19 @@ mod tests {
         assert_eq!(cs.font_family_for_lang(1), "Arial");
         assert_eq!(cs.font_family_for_lang(3), "함초롬돋움"); // 빈 문자열 → 한국어 폴백
         assert_eq!(cs.font_family_for_lang(99), "함초롬돋움"); // 범위 초과 → 한국어 폴백
+    }
+
+    /// 끝 자리가 1인 문단 간격은 글자 단위다 (33670 재저장본: 161 → 한글 간격 400 HWPUNIT, 15곳)
+    #[test]
+    fn odd_paragraph_gap_is_stored_in_character_units() {
+        assert_eq!(
+            para_gap_px(161, DEFAULT_DPI, 2.0),
+            hwpunit_to_px(400, DEFAULT_DPI)
+        );
+        assert_eq!(
+            para_gap_px(160, DEFAULT_DPI, 2.0),
+            hwpunit_to_px(80, DEFAULT_DPI)
+        );
+        assert_eq!(para_gap_px(0, DEFAULT_DPI, 2.0), 0.0);
     }
 }

@@ -1397,6 +1397,13 @@ pub(crate) fn resolved_to_text_style(
             strikethrough: cs.strikethrough,
             letter_spacing: cs.letter_spacing_for_lang(lang_index),
             ratio: cs.ratio_for_lang(lang_index),
+            latin_slot: (lang_index != 1).then(|| {
+                Box::new((
+                    cs.font_family_for_lang(1).to_string(),
+                    cs.letter_spacing_for_lang(1),
+                    cs.ratio_for_lang(1),
+                ))
+            }),
             default_tab_width: 0.0,
             tab_stops: Vec::new(),
             auto_tab_right: false,
@@ -1561,10 +1568,15 @@ fn haansoft_latin_override(primary_name: &str, c: char) -> Option<f64> {
 /// 명조(HY견명조 치환) 등 여타 = 반각 (80168 개정안{{7}} p9/p13 '시ㆍ도조례'
 /// 1줄 오라클, 개정안{{1}} P21 마크와 반각 양립 검증). embedded 메트릭
 /// (HY견명조 수록분)이 전각이라 룩업보다 앞서 판정하되, 함초롬(HCR) 계열은
-/// embedded 메트릭을 신뢰한다 (None 반환).
+/// embedded 메트릭을 신뢰한다 (None 반환). [#2279] 한컴바탕/한컴돋움
+/// (Haansoft 실메트릭, ㆍ=1.0em)도 동일하게 embedded 메트릭을 신뢰한다.
 pub(crate) fn area_dot_fallback_width(font_family: &str, font_size: f64) -> Option<f64> {
     let fam = font_family.split(',').next().unwrap_or("").trim();
-    if fam.contains("함초롬") || fam.contains("HCR") {
+    if fam.contains("함초롬")
+        || fam.contains("HCR")
+        || fam.contains("한컴")
+        || fam.contains("Haansoft")
+    {
         return None;
     }
     Some(if fam.contains("한양신명조") {
@@ -1656,6 +1668,12 @@ pub(crate) fn estimate_text_width(text: &str, style: &TextStyle) -> f64 {
     default_measurer().estimate_text_width(text, style)
 }
 
+/// `․`(U+2024)는 이 글꼴들에서 전각으로 찍힌다 (한글 PDF 실측 0.99~1.00em)
+fn one_dot_leader_is_full_width(family: &str) -> bool {
+    let primary = family.split(',').next().unwrap_or("").trim();
+    matches!(primary, "HY신명조" | "휴먼명조")
+}
+
 /// 텍스트 폭 추정 (round 없이 raw px 반환)
 ///
 /// 줄바꿈 엔진 전용. 단일 문자 토큰의 반올림 누적 오차를 방지한다.
@@ -1670,6 +1688,13 @@ pub(crate) fn estimate_text_width_unrounded(text: &str, style: &TextStyle) -> f6
 
     let char_width = |i: usize| -> f64 {
         let c = chars[i];
+        // 한글은 띄어쓰기와 ASCII 문장부호를 글자 슬롯과 무관하게 영문 슬롯으로 잰다 (상류 #7387·#7418)
+        let slot = (c == ' ' || c.is_ascii_punctuation())
+            .then_some(style.latin_slot.as_deref())
+            .flatten();
+        let font_family = slot.map_or(style.font_family.as_str(), |s| s.0.as_str());
+        let letter_spacing = slot.map_or(style.letter_spacing, |s| s.1);
+        let ratio = slot.map_or(ratio, |s| if s.2 > 0.0 { s.2 } else { 1.0 });
         if c == '\u{2007}' {
             return font_size * 0.5 * ratio + style.letter_spacing + style.extra_char_spacing;
         }
@@ -1681,18 +1706,20 @@ pub(crate) fn estimate_text_width_unrounded(text: &str, style: &TextStyle) -> f6
         if c == '\u{F081C}' {
             return 0.0;
         }
-        let base_w_raw = if let Some(w) = (c == '\u{318D}')
-            .then(|| area_dot_fallback_width(&style.font_family, font_size))
+        let base_w_raw = if c == '\u{2024}' && one_dot_leader_is_full_width(font_family) {
+            font_size
+        } else if let Some(w) = (c == '\u{318D}')
+            .then(|| area_dot_fallback_width(font_family, font_size))
             .flatten()
         {
             w
         } else if let Some(w) =
-            measure_char_width_embedded(&style.font_family, style.bold, style.italic, c, font_size)
+            measure_char_width_embedded(font_family, style.bold, style.italic, c, font_size)
         {
             w
         } else if cluster_len[i] > 1 || is_cjk_char(c) || is_fullwidth_symbol(c) {
             font_size
-        } else if is_narrow_punctuation(c) || is_narrow_paren_for_font(&style.font_family, c) {
+        } else if is_narrow_punctuation(c) || is_narrow_paren_for_font(font_family, c) {
             // Task #257: 콤마·중점 등 narrow glyph 폴백 폭 (0.5 → 0.3).
             font_size * 0.3
         } else {
@@ -1705,7 +1732,13 @@ pub(crate) fn estimate_text_width_unrounded(text: &str, style: &TextStyle) -> f6
         } else {
             base_w_raw
         };
-        let mut w = base_w * ratio + style.letter_spacing + style.extra_char_spacing;
+        // 자간은 글자 크기가 아니라 그 글자의 폭에 비례한다 (상류 #2279)
+        let spacing = if font_size > 0.0 {
+            letter_spacing * (base_w * ratio / font_size)
+        } else {
+            letter_spacing
+        };
+        let mut w = base_w * ratio + spacing + style.extra_char_spacing;
         if c == ' ' {
             w += style.extra_word_spacing;
         }
@@ -1714,7 +1747,7 @@ pub(crate) fn estimate_text_width_unrounded(text: &str, style: &TextStyle) -> f6
         }
         // 음수 자간(letter_spacing + extra_char_spacing < 0) 시
         // per-char 최소 advance 클램프로 narrow glyph 역진 방지.
-        if style.letter_spacing + style.extra_char_spacing < 0.0 {
+        if letter_spacing + style.extra_char_spacing < 0.0 {
             let min_w = base_w * ratio * 0.5;
             w = w.max(min_w);
         }
@@ -2094,6 +2127,58 @@ mod tests {
         assert!(haansoft_latin_override("함초롬바탕 확장", '(').is_none());
         assert!(haansoft_latin_override("HCR Batang Ext", '(').is_none());
         assert!(haansoft_latin_override("바탕", '(').is_none());
+    }
+
+    // ── #2279 한컴돋움/한컴바탕 = Haansoft 실메트릭 ──
+
+    /// 한컴돋움/한컴바탕의 실체는 Haansoft Dotum/Batang (HDOTUM.TTF/HBATANG.TTF
+    /// name table 한국어명). 한글 PDF 실측(36398599 pi35 단일줄 무신축 '*' run:
+    /// 0.583em, 한글 음절 1.0em)과 hmtx 가 일치 — HCR(함초롬) 메트릭('*' 0.498,
+    /// 음절 0.97em)으로 회귀하면 '*' 마스킹 구분선·본문 래핑 줄수가 한글 대비
+    /// ±1 이탈한다 (92 컨트롤셋 36398599/36399105 −1쪽 계열).
+    #[test]
+    fn issue_2279_hancom_dotum_batang_use_haansoft_metrics() {
+        let fs = 20.0; // 15pt
+        let w = |fam: &str, c: char| {
+            measure_char_width_embedded(fam, false, false, c, fs)
+                .unwrap_or_else(|| panic!("측정 실패: {fam} {c:?}"))
+        };
+        // 한컴돋움 = Haansoft Dotum
+        assert!(
+            (w("한컴돋움", '*') - fs * 0.583).abs() < 0.05,
+            "'*' {}",
+            w("한컴돋움", '*')
+        );
+        assert!(
+            (w("한컴돋움", '0') - fs * 0.583).abs() < 0.05,
+            "'0' {}",
+            w("한컴돋움", '0')
+        );
+        assert!(
+            (w("한컴돋움", '가') - fs * 1.0).abs() < 0.05,
+            "'가' {}",
+            w("한컴돋움", '가')
+        );
+        // 한컴바탕 = Haansoft Batang (음절 1.0em; ASCII 는 #2156 표와 동일)
+        assert!(
+            (w("한컴바탕", '가') - fs * 1.0).abs() < 0.05,
+            "'가' {}",
+            w("한컴바탕", '가')
+        );
+        assert!(
+            (w("한컴바탕", '*') - fs * 0.5).abs() < 0.05,
+            "'*' {}",
+            w("한컴바탕", '*')
+        );
+        // 함초롬돋움은 종전대로 HCR Dotum 메트릭 유지 (한글 대체 여부 미실측)
+        assert!(
+            (w("함초롬돋움", '가') - fs * 0.97).abs() < 0.05,
+            "HCR '가' {}",
+            w("함초롬돋움", '가')
+        );
+        // ㆍ(U+318D): 한컴 계열은 area_dot 폴백 대신 embedded 메트릭(1.0em) 신뢰
+        assert!(area_dot_fallback_width("한컴돋움", fs).is_none());
+        assert!(area_dot_fallback_width("한컴바탕", fs).is_none());
     }
 
     // ── MockTextMeasurer 테스트 ──
@@ -2685,4 +2770,49 @@ mod tests {
     // HWP5 의 `tab_extended[0]` 가 이미 right-tab 결과 위치 (= 우측 끝 - 한컴_seg_w)
     // 로 저장되어 있어 LEFT fallback 이 인코딩 의도와 정합. 본 테스트는 합성 데이터
     // 기반의 잘못된 가정 (RIGHT 정확 매치) 을 검증하던 것이라 삭제.
+
+    /// 자간은 글자 폭에 비례하고, 띄어쓰기·문장부호는 영문 글꼴 칸으로 잰다 (줄 나눔 전용)
+    #[test]
+    fn line_fill_width_scales_letter_spacing_and_uses_the_latin_space() {
+        let mut style = TextStyle {
+            font_family: "함초롬바탕".to_string(),
+            font_size: 20.0,
+            ..Default::default()
+        };
+        let plain = |s: &TextStyle, t: &str| estimate_text_width_unrounded(t, s);
+        let (wide, narrow) = (plain(&style, "가"), plain(&style, "."));
+        style.letter_spacing = -2.0;
+        assert!((plain(&style, "가") - wide * 0.9).abs() < 1e-6);
+        assert!((plain(&style, ".") - narrow * 0.9).abs() < 1e-6);
+
+        style.letter_spacing = 0.0;
+        // 영문 글꼴 칸의 장평·글꼴은 띄어쓰기와 문장부호에만 쓰인다
+        let latin = TextStyle {
+            font_family: "Times New Roman".to_string(),
+            ratio: 0.8,
+            ..style.clone()
+        };
+        let own = (plain(&style, " "), plain(&style, "."));
+        style.latin_slot = Some(Box::new((latin.font_family.clone(), 0.0, latin.ratio)));
+        for (t, own) in [(" ", own.0), (".", own.1)] {
+            assert_eq!(plain(&style, t), plain(&latin, t));
+            assert_ne!(plain(&style, t), own);
+        }
+        assert_eq!(plain(&style, "가"), wide);
+    }
+
+    #[test]
+    fn one_dot_leader_is_full_width_only_in_measured_fonts() {
+        let width = |family: &str| {
+            let style = TextStyle {
+                font_family: family.to_string(),
+                font_size: 20.0,
+                ..Default::default()
+            };
+            estimate_text_width_unrounded("\u{2024}", &style)
+        };
+        assert_eq!(width("휴먼명조"), 20.0);
+        assert_eq!(width("HY신명조"), 20.0);
+        assert!(width("한컴바탕") < 20.0);
+    }
 }

@@ -2698,6 +2698,7 @@ impl DocumentCore {
 
     fn paginate_pass(&mut self, force_breaks: &[std::collections::HashSet<usize>]) {
         self.invalidate_page_tree_cache();
+        crate::renderer::layout::assign_list_markers(&mut self.document.sections, &self.styles);
         // [#2004] 부동 이미지 스택 → 인라인 재분류 정규화본 재계산(원본 무손상).
         self.compute_render_normalized();
         let paginator = Paginator::new(self.dpi);

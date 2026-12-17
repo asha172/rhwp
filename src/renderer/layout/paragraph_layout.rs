@@ -81,6 +81,161 @@ fn paragraph_active_text_style(
     }
 }
 
+/// 자동 번호·글머리표의 글을 **문서 순서로 한 번** 계산해 문단에 둔다 (상류 v0.8.7 #7436 이식).
+/// 줄 채움은 문단 하나만 보므로 번호 계수기를 가질 수 없다 — 쪽 나누기 전에 여기서 정해 둔다.
+pub(crate) fn assign_list_markers(
+    sections: &mut [crate::model::document::Section],
+    styles: &ResolvedStyleSet,
+) {
+    fn marker(
+        para: &Paragraph,
+        styles: &ResolvedStyleSet,
+        outline_id: u16,
+        state: &mut super::NumberingState,
+    ) -> Option<crate::model::paragraph::ListMarker> {
+        let style = styles.para_styles.get(para.para_shape_id as usize)?;
+        match style.head_type {
+            HeadType::None => None,
+            HeadType::Bullet => {
+                let bullet = styles
+                    .bullets
+                    .get(style.numbering_id.checked_sub(1)? as usize)?;
+                if bullet.bullet_char == '\u{FFFF}' {
+                    return None;
+                }
+                Some(crate::model::paragraph::ListMarker {
+                    text: map_pua_bullet_char(bullet.bullet_char).to_string(),
+                    attr: bullet.attr,
+                    width_adjust: bullet.width_adjust,
+                    text_distance: bullet.text_distance,
+                    char_shape_id: bullet.char_shape_id,
+                    bullet: true,
+                })
+            }
+            HeadType::Outline | HeadType::Number => {
+                if super::para_is_empty_topbottom_table_anchor(para) {
+                    return None;
+                }
+                let id = resolve_numbering_id(style.head_type, style.numbering_id, outline_id);
+                let numbering = styles.numberings.get(id.checked_sub(1)? as usize)?;
+                let counters = state.advance(id, style.para_level, para.numbering_restart);
+                let level = (style.para_level as usize).min(6);
+                let text = expand_numbering_format(
+                    &numbering.level_formats[level],
+                    &counters,
+                    numbering,
+                    &numbering.level_start_numbers,
+                    level,
+                );
+                let head = numbering.heads[level];
+                (!text.is_empty()).then_some(crate::model::paragraph::ListMarker {
+                    text,
+                    attr: head.attr,
+                    width_adjust: head.width_adjust,
+                    text_distance: head.text_distance,
+                    char_shape_id: head.char_shape_id,
+                    bullet: false,
+                })
+            }
+        }
+    }
+    fn visit(
+        para: &mut Paragraph,
+        styles: &ResolvedStyleSet,
+        outline_id: u16,
+        state: &mut super::NumberingState,
+    ) {
+        para.list_marker = marker(para, styles, outline_id, state);
+        for control in &mut para.controls {
+            if let Control::Table(table) = control {
+                for cell in &mut table.cells {
+                    for p in &mut cell.paragraphs {
+                        visit(p, styles, outline_id, state);
+                    }
+                }
+            }
+        }
+    }
+    let mut state = super::NumberingState::default();
+    for section in sections {
+        let outline_id = section.section_def.outline_numbering_id;
+        for para in &mut section.paragraphs {
+            visit(para, styles, outline_id, &mut state);
+        }
+    }
+}
+
+/// 자동 번호·글머리표가 첫 줄과 이어지는 줄의 시작에 더하는 폭(px) — 상류 v0.8.7 #7418 규칙.
+///
+/// 영역 = 글자 폭 + 너비 보정 + 본문과의 거리. 자동 내어쓰기면 두 줄 모두 `영역 − max(들여쓰기,0)`,
+/// 아니면 첫 줄만 영역만큼 더한다.
+pub(crate) fn list_marker_insets(
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+) -> Option<(f64, f64)> {
+    let marker = para.list_marker.as_ref()?;
+    let indent = styles.para_styles.get(para.para_shape_id as usize)?.indent;
+    let lang = |t: &str| {
+        t.chars()
+            .next()
+            .map(crate::renderer::style_resolver::detect_lang_category)
+            .unwrap_or(0)
+    };
+    let own = marker.char_shape_id;
+    let style = if own == u32::MAX || own == 0 || own as usize >= styles.char_styles.len() {
+        let id = para
+            .char_shape_id_at(0)
+            .or_else(|| para.char_shapes.first().map(|cs| cs.char_shape_id))
+            .unwrap_or(0);
+        resolved_to_text_style(styles, id, lang(&para.text))
+    } else {
+        resolved_to_text_style(styles, own, lang(&marker.text))
+    };
+    let mut style = style;
+    let glyph = if marker.bullet && !marker.text.is_ascii() {
+        style.font_size * marker.text.chars().count() as f64
+    } else {
+        // 번호는 문단 끝 글자 모양의 (숫자·문장부호는 영문) 슬롯으로 잰다 — 한글 PDF 1,036곳 중 961곳 1px 안
+        let id = if own == u32::MAX || own == 0 || own as usize >= styles.char_styles.len() {
+            para.char_shapes
+                .last()
+                .map(|cs| cs.char_shape_id)
+                .unwrap_or(0)
+        } else {
+            own
+        };
+        style = resolved_to_text_style(styles, id, 1);
+        marker
+            .text
+            .chars()
+            .map(|c| {
+                let g = if c.is_ascii() {
+                    1
+                } else {
+                    crate::renderer::style_resolver::detect_lang_category(c)
+                };
+                super::text_measurement::estimate_text_width_unrounded(
+                    &c.to_string(),
+                    &resolved_to_text_style(styles, id, g),
+                )
+            })
+            .sum()
+    };
+    let hu = |v: i16| hwpunit_to_px(v as i32, crate::renderer::DEFAULT_DPI);
+    let distance = if marker.attr & (1 << 4) != 0 {
+        hu(marker.text_distance)
+    } else {
+        style.font_size * marker.text_distance as f64 / 100.0
+    };
+    let area = (glyph + hu(marker.width_adjust) + distance).max(0.0);
+    Some(if marker.attr & (1 << 3) != 0 {
+        let extra = (area - indent.max(0.0)).max(0.0);
+        (extra, extra)
+    } else {
+        (area, 0.0)
+    })
+}
+
 fn numbering_marker_text_style(
     styles: &ResolvedStyleSet,
     para: Option<&Paragraph>,
@@ -2542,6 +2697,11 @@ impl LayoutEngine {
                     .unwrap_or(0.0);
                 if vpos0_px > 0.0 && vpos0_px <= spacing_before + 0.5 {
                     y += vpos0_px;
+                } else if !styles.hwp3_variant
+                    && para.is_some_and(|p| p.line_segs.is_empty() && !p.text.trim().is_empty())
+                {
+                    // 줄 기록이 없는 문단은 증거가 없으므로 한글 규칙(쪽 맨 위에서도 앞 간격 유지)을 따른다
+                    y += spacing_before;
                 }
             }
         }
@@ -2976,6 +3136,8 @@ impl LayoutEngine {
                 && !empty_tac_guide_has_explicit_shape_height
                 && (cell_ctx.is_none() || max_fs > 0.0)
                 && raw_lh > max_fs * 1.5
+                // 줄 기록이 없는 본문 줄은 뒤에서 자리를 되돌려 줄 값이 없으므로 개체 높이를 그대로 쓴다
+                && !(cell_ctx.is_none() && para.is_some_and(|p| p.line_segs.is_empty()))
             {
                 // Shape와 텍스트가 같은 줄에 있으면 Shape 높이가 line_height에 포함된다.
                 // [#1842] 셀 내부에서 max_fs=0(텍스트 없는 tac-전용 줄)이면 이 보정의
@@ -4016,7 +4178,30 @@ impl LayoutEngine {
 
         // ComposedLine이 없으면 기본 높이 + 빈 TextRun 생성 (편집용)
         if composed.lines.is_empty() && start_line == 0 {
-            let default_height = hwpunit_to_px(400, self.dpi);
+            // 쪽 채움과 같은 값을 쓴다 — 400 고정이면 줄 기록 없는 빈 문단이 4pt 로 눌린다 (상류 #3820)
+            let (default_height, default_spacing) = para
+                .filter(|_| cell_ctx.is_none())
+                .and_then(|p| {
+                    crate::renderer::typeset::empty_paragraph_fallback_line_metrics(
+                        p,
+                        styles,
+                        para_style,
+                        styles.hwp3_variant,
+                    )
+                    .or_else(|| {
+                        // 글자처럼 놓인 개체만 든 문단은 개체 높이만큼 내려간다 (상류 #7062)
+                        let inner = col_area.width
+                            - para_style.map_or(0.0, |s| s.margin_left + s.margin_right);
+                        let m = crate::renderer::tac_object_stack_line_metrics(
+                            p,
+                            self.dpi,
+                            Some(inner.max(0.0)),
+                        )?;
+                        let gap = crate::renderer::tac_object_leading(p, styles, para_style);
+                        Some((m.iter().map(|x| x.0).sum(), gap * m.len() as f64))
+                    })
+                })
+                .unwrap_or((hwpunit_to_px(400, self.dpi), 0.0));
             let line_id = tree.next_id();
             let mut line_node = RenderNode::new(
                 line_id,
@@ -4058,7 +4243,7 @@ impl LayoutEngine {
             line_node.children.push(run_node);
 
             col_node.children.push(line_node);
-            y += default_height;
+            y += default_height + default_spacing;
         }
 
         y

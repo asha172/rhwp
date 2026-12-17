@@ -183,14 +183,26 @@ fn note_number_format_from_hwp_code(code: u8) -> RenderNumberFormat {
     }
 }
 
-fn empty_paragraph_fallback_line_metrics(
+pub(crate) fn empty_paragraph_fallback_line_metrics(
     para: &Paragraph,
     styles: &ResolvedStyleSet,
     para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
     hwp3_legacy_caps: bool,
 ) -> Option<(f64, f64)> {
+    // 머리말·꼬리말·새 번호·감추기처럼 자리를 차지하지 않는 것만 든 문단도 빈 줄 하나를 쓴다
+    let only_invisible = para.controls.iter().all(|c| {
+        matches!(
+            c,
+            Control::Header(_)
+                | Control::Footer(_)
+                | Control::NewNumber(_)
+                | Control::PageHide(_)
+                | Control::PageNumberPos(_)
+                | Control::Bookmark(_)
+        )
+    });
     if !para.text.is_empty()
-        || !para.controls.is_empty()
+        || !only_invisible
         || !para.line_segs.is_empty()
         || para.char_count == 0
     {
@@ -397,6 +409,8 @@ const ROWBREAK_TRAILING_EMPTY_ROW_OVERFLOW_TOLERANCE_PX: f64 = 40.0;
 const SAVED_TAIL_VPOS_OVERFLOW_TOLERANCE_PX: f64 = 128.0;
 
 struct TypesetState {
+    /// 지금 놓는 글자처럼 취급 표 아래의 줄 간격(px). 줄 기록이 없는 문단에서만 쓴다.
+    tac_leading: f64,
     /// 완성된 페이지 목록
     pages: Vec<PageContent>,
     /// 현재 단에 쌓이는 항목
@@ -2056,6 +2070,7 @@ impl TypesetState {
             vpos_last_snap_moved: false,
             vpos_prev_tac_stored_advance: false,
             tac_stored_advance_pending: false,
+            tac_leading: 0.0,
             vpos_prev_layout_para: None,
             vpos_prev_partial_table: false,
             vpos_col_anchor: 0.0,
@@ -11426,12 +11441,13 @@ impl TypesetEngine {
         let raw_spacing_before = para_style.map(|s| s.spacing_before).unwrap_or(0.0);
         let spacing_after = para_style.map(|s| s.spacing_after).unwrap_or(0.0);
 
-        // [Task #998 실험] spacing_before=0 으로 강제 — 효과 측정용
-        let spacing_before = if para.line_segs.is_empty() && !para.text.is_empty() {
-            0.0
-        } else {
-            raw_spacing_before
-        };
+        // [Task #998] 위 간격을 빼는 것은 HWP3 변환본만이다 — 한글은 줄 기록 없는 문단도 위 간격을 센다
+        let spacing_before =
+            if para.line_segs.is_empty() && !para.text.is_empty() && styles.hwp3_variant {
+                0.0
+            } else {
+                raw_spacing_before
+            };
         // [Task #874 Case 3] `<...>` 단독 paragraph 의 paragraph-level extra spacing 제거.
         // 이전 #866 Stage 2 는 paragraph 위·아래 각 +20px (총 +40px) 을 paragraph 자체 height
         // 에 포함시켰으나, typeset 의 zone 전환 패딩(solo_zone_pad +16px enter +16px leave)
@@ -11622,19 +11638,11 @@ impl TypesetEngine {
                     // line_spacing=extra) 의미와 정합되게 분해 — 종전 처럼 ls_val/100 전체를
                     // line_height 에 baking 하고 line_spacing_px=0 으로 두면 trailing_ls 제거
                     // 효과 (height_for_fit) 가 line_segs 있는 path 와 어긋남.
-                    use crate::model::style::LineSpacingType;
                     if text_before_picture_line {
                         (max_fs.max(1.0), hwpunit_to_px(line.line_spacing, self.dpi))
                     } else {
-                        match ls_type {
-                            LineSpacingType::Percent => {
-                                let extra = (max_fs * (ls_val - 100.0) / 100.0).max(0.0);
-                                (max_fs, extra)
-                            }
-                            LineSpacingType::Fixed => (ls_val.max(max_fs), 0.0),
-                            LineSpacingType::SpaceOnly => (max_fs, ls_val.max(0.0)),
-                            LineSpacingType::Minimum => (ls_val.max(max_fs), 0.0),
-                        }
+                        // 그리는 쪽과 같은 계산을 쓴다 (따로 두면 규칙이 한쪽에만 들어간다)
+                        crate::renderer::corrected_line_metrics(0.0, 0.0, max_fs, ls_type, ls_val)
                     }
                 } else {
                     crate::renderer::corrected_line_metrics_for_source(
@@ -11682,7 +11690,8 @@ impl TypesetEngine {
                     self.dpi,
                     line_available_width_px(0),
                 ) {
-                    pairs.extend(metrics);
+                    let leading = crate::renderer::tac_object_leading(para, styles, para_style);
+                    pairs.extend(metrics.into_iter().map(|(h, ls)| (h, ls + leading)));
                 }
             }
             pairs.into_iter().unzip()
@@ -11912,7 +11921,10 @@ impl TypesetEngine {
         // [Task #643] VPOS_CORR 백워드 허용 (8px) 으로 layout drift 누적이 해소됨.
         const DEFAULT_LAYOUT_DRIFT_SAFETY_PX: f64 = 4.0;
         const ROWBREAK_LAYOUT_DRIFT_SAFETY_PX: f64 = 0.0;
-        let layout_drift_safety_px = if section_has_zero_high_attr_rowbreak_table(paragraphs) {
+        // 줄 기록이 없는 문단은 우리가 계산한 줄 높이가 그대로 쓰이므로 여유를 두지 않는다.
+        let layout_drift_safety_px = if (para.line_segs.is_empty() && !self.is_hwp3_variant.get())
+            || section_has_zero_high_attr_rowbreak_table(paragraphs)
+        {
             ROWBREAK_LAYOUT_DRIFT_SAFETY_PX
         } else {
             DEFAULT_LAYOUT_DRIFT_SAFETY_PX
@@ -12146,6 +12158,18 @@ impl TypesetEngine {
         // 실제 한컴 줄 흐름이 유지된다(#1116).
         let trim_spacing_before_for_flow =
             !st.is_hwp3_variant && !para_near_rowbreak_table(paragraphs, para_idx);
+        // 저장 줄 위치가 있는 문단은 간격을 덜 더해 두고 다음 문단의 저장 위치로 바로잡는데, 다음 문단에
+        // 줄 기록이 없으면 바로잡을 값이 없어 아래 간격이 사라진다(성과요구수준서 pi=1148 → 13.3px 부족).
+        let next_para_has_no_saved_lines = !styles.hwp3_variant
+            && st.col_count == 1
+            && paragraphs
+                .get(para_idx + 1)
+                .is_some_and(|p| p.line_segs.is_empty() && !p.text.trim().is_empty());
+        let whole_para_advance = if next_para_has_no_saved_lines {
+            fmt.total_height
+        } else {
+            fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow)
+        };
 
         let current_page_vpos_base = st.vpos_page_base.or_else(|| {
             st.current_items
@@ -12257,7 +12281,7 @@ impl TypesetEngine {
             //   - 다단 (col_count > 1): height_for_fit (exam_eng 8p 정상 단 채움 복원)
             // 다단에서는 layout 이 vpos 기반으로 항목을 단별로 stacking 하므로
             // typeset 누적 시 trailing_ls 인플레이션이 단을 조기 종료시킴.
-            let advance = fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow);
+            let advance = whole_para_advance;
             st.current_height += advance;
             if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
                 eprintln!(
@@ -12335,8 +12359,7 @@ impl TypesetEngine {
                 st.current_items.push(PageItem::FullParagraph {
                     para_index: para_idx,
                 });
-                let advance =
-                    fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow);
+                let advance = whole_para_advance;
                 st.current_height += advance;
                 st.flow_underrun += (fmt.total_height - advance).max(0.0);
                 if let Some(v) = body_bottom_vpos {
@@ -12445,7 +12468,7 @@ impl TypesetEngine {
             //   - 다단 (col_count > 1): height_for_fit (exam_eng 8p 정상 단 채움 복원)
             // 다단에서는 layout 이 vpos 기반으로 항목을 단별로 stacking 하므로
             // typeset 누적 시 trailing_ls 인플레이션이 단을 조기 종료시킴.
-            let advance = fmt.flow_advance_height(para, st.col_count, trim_spacing_before_for_flow);
+            let advance = whole_para_advance;
             st.current_height += advance;
             if std::env::var("RHWP_DIAG_PARAFIT").is_ok() {
                 eprintln!(
@@ -12524,6 +12547,13 @@ impl TypesetEngine {
                 .last()
                 .map(|s| s.vertical_pos + s.line_height > 60_000)
                 .unwrap_or(false);
+        // 줄 기록이 없는 문단은 첫 줄 앞에 문단 위 간격까지 들어가야 이 쪽에 남는다
+        // (성과요구수준서 p27: 남은 17.4px < 위 간격 6.67 + 줄 16 → 한글은 문단째 다음 쪽)
+        let first_line_h = if para.line_segs.is_empty() && !styles.hwp3_variant {
+            first_line_h + fmt.spacing_before
+        } else {
+            first_line_h
+        };
         if (st.current_height >= available || remaining < first_line_h || stored_whole_para_reset)
             && !st.current_items.is_empty()
             && !hwp_first_line_before_reset_fits
@@ -12791,7 +12821,10 @@ impl TypesetEngine {
                     < measured.row_heights.iter().sum::<f64>() - 0.01;
                 let split_evidence = shrunk
                     && para_has_non_whitespace_text(para)
-                    && declared_split_by_stored
+                    && (declared_split_by_stored
+                        || crate::renderer::height_measurer::declared_height_is_first_fragment(
+                            measured, para, table, self.dpi,
+                        ))
                     && split_cut_is_consistent(measured);
                 let block_shrink = shrunk && (!para_has_non_whitespace_text(para) || split_evidence);
                 if std::env::var("RHWP_DIAG_FITDOWN").is_ok() && shrunk {
@@ -13635,6 +13668,11 @@ impl TypesetEngine {
                     let is_first_placed = first_placed_table == Some(ctrl_idx);
                     let is_last_placed = last_placed_table == Some(ctrl_idx);
                     if self.is_effective_tac_table(para, table, &fmt) {
+                        st.tac_leading = crate::renderer::tac_object_leading(
+                            para,
+                            styles,
+                            styles.para_styles.get(para.para_shape_id as usize),
+                        );
                         self.typeset_tac_table(
                             st,
                             para_idx,
@@ -14188,7 +14226,13 @@ impl TypesetEngine {
                 st.pages.len(),
             );
         }
-        if st.current_height + table_height > available
+        // 줄 기록이 없는 문단: 표 뒤의 문단 간격은 쪽 끝에서 잘려도 되므로 들어가는지 볼 때 뺀다
+        let trailing_gap = if para.line_segs.is_empty() && !self.is_hwp3_variant.get() {
+            fmt.spacing_after
+        } else {
+            0.0
+        };
+        if st.current_height + table_height - trailing_gap > available
             && !fits_after_overlay_shapes
             && !saved_tac_table_bottom_fits
             && !st.current_items.is_empty()
@@ -14386,6 +14430,13 @@ impl TypesetEngine {
             // (pi114: +20.5→+44.1 악화) 존재. 82802 56→57(hc=51) 악화 실측.
             // vpos-스냅/NO_LS 축과의 동시 정합 없이는 적용 불가.
             st.current_height += pre_height + table_total_height;
+            // 줄 기록 없는 빈 문단에 걸린 자리차지 표는 세로 위치만큼 내려와 놓이고 그만큼 뒤도 밀린다
+            if para.line_segs.is_empty()
+                && para.text.is_empty()
+                && is_para_topbottom_float(&table.common)
+            {
+                st.current_height += hwpunit_to_px(signed_vertical_offset.max(0), self.dpi);
+            }
         }
         // [#2243 진단] TAC 표 라인 회계 분해 — 동작 불변.
         if std::env::var("RHWP_DIAG_TAC").is_ok() {
@@ -14468,6 +14519,9 @@ impl TypesetEngine {
         let is_tac = self.is_effective_tac_table(para, table, fmt);
         if is_tac && fmt.total_height > fmt.height_for_fit && !has_post_text {
             st.current_height += fmt.total_height - fmt.height_for_fit;
+        } else if table.common.treat_as_char && para.line_segs.is_empty() && !has_post_text {
+            // 줄 기록 없는 빈 문단의 글자처럼 놓인 표 — 그릴 때와 같은 줄 간격을 센다
+            st.current_height += st.tac_leading;
         }
         // [2026-09-05] 이 표 호스트의 흐름 전진이 저장 줄(lh + ls)에서 왔으면 표시한다 — 다음 문단의
         // 안전 마진 면제 근거(렌더러 layout_table_item 도 저장 lh·ls 로 전진해 두 엔진이 같은 값).
@@ -16160,10 +16214,24 @@ impl TypesetEngine {
                 st.current_items.len(),
             );
         }
-        if st.current_height + table_total <= available
+        // 본문 글이 있는 문단에 걸린 자리차지 표는 문단 맨 위에서 세로 위치만큼 내려온 자리에
+        // 놓인다. 그 거리까지 더해 이 쪽에 들어가는지 본다 (이식형 33670: 27.7px 을 빼먹어
+        // 한글이 나누는 표를 한 쪽에 통째로 넣었다). 줄 기록이 없는 문단에만 쓴다.
+        let float_drop = if para.line_segs.is_empty()
+            && is_para_topbottom_float(&table.common)
+            && (para_has_non_whitespace_text(para) || para.text.is_empty())
+        {
+            hwpunit_to_px(
+                signed_hwpunit(table.common.vertical_offset).max(0),
+                self.dpi,
+            )
+        } else {
+            0.0
+        };
+        if st.current_height + float_drop + table_total <= available
             || fits_after_overlay_shapes
             || single_row_object_height_advance.is_some()
-            || declared_table_whole_fits
+            || (declared_table_whole_fits && float_drop <= 0.0)
         {
             self.place_table_with_text(
                 st,
@@ -20452,5 +20520,141 @@ mod tests {
              실제 {} 페이지 — 미수정 시 한 앵커에 스택",
             typeset_result.pages.len(),
         );
+    }
+
+    /// 줄 기록이 없는 글 문단. `text` 는 한 줄짜리다.
+    fn unsaved_text_paragraph(text: &str) -> Paragraph {
+        Paragraph {
+            text: text.to_string(),
+            char_offsets: (0..text.chars().count() as u32).collect(),
+            char_count: text.chars().count() as u32 + 1,
+            char_shapes: vec![crate::model::paragraph::CharShapeRef {
+                start_pos: 0,
+                char_shape_id: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn unsaved_styles(spacing_before: f64, spacing_after: f64) -> ResolvedStyleSet {
+        use crate::renderer::style_resolver::{ResolvedCharStyle, ResolvedParaStyle};
+        ResolvedStyleSet {
+            char_styles: vec![ResolvedCharStyle {
+                font_size: 16.0,
+                ratio: 1.0,
+                ..Default::default()
+            }],
+            para_styles: vec![ResolvedParaStyle {
+                line_spacing: 100.0,
+                spacing_before,
+                spacing_after,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn typeset_page_count(paras: &[Paragraph], styles: &ResolvedStyleSet) -> usize {
+        let composed: Vec<ComposedParagraph> = paras
+            .iter()
+            .map(crate::renderer::composer::compose_paragraph)
+            .collect();
+        let (page_def, col_def) = (a4_page_def(), ColumnDef::default());
+        let (_, measured) = Paginator::with_default_dpi()
+            .paginate(paras, &composed, styles, &page_def, &col_def, 0);
+        TypesetEngine::with_default_dpi()
+            .typeset_section(
+                paras,
+                &composed,
+                styles,
+                &page_def,
+                &col_def,
+                0,
+                &measured.tables,
+                false,
+                &std::collections::HashSet::new(),
+            )
+            .pages
+            .len()
+    }
+
+    /// 줄 기록이 없는 문단도 위 간격을 쪽 채우기에 센다 — 쪽 맨 위 문단도 예외가 아니다
+    #[test]
+    fn unsaved_paragraph_counts_its_spacing_before() {
+        let (page_def, col_def) = (a4_page_def(), ColumnDef::default());
+        let body = PageLayoutInfo::from_page_def(&page_def, &col_def, DEFAULT_DPI)
+            .body_area
+            .height;
+        let spacing = 24.0;
+        let per_page = (body / (16.0 + spacing)).floor() as usize;
+        let paras = |n: usize| vec![unsaved_text_paragraph("글"); n];
+        let styles = unsaved_styles(spacing, 0.0);
+        assert_eq!(typeset_page_count(&paras(per_page), &styles), 1);
+        assert_eq!(typeset_page_count(&paras(per_page + 1), &styles), 2);
+    }
+
+    /// 쪽 끝에 놓는 글자처럼 취급 표는 그 문단의 아래 간격이 넘쳐도 들어간 것으로 본다
+    #[test]
+    fn unsaved_inline_table_may_overrun_only_by_its_spacing_after() {
+        let (page_def, col_def) = (a4_page_def(), ColumnDef::default());
+        let body = PageLayoutInfo::from_page_def(&page_def, &col_def, DEFAULT_DPI)
+            .body_area
+            .height;
+        let inline_table = |height_px: f64| {
+            let height = crate::renderer::px_to_hwpunit(height_px, DEFAULT_DPI) as u32;
+            let mut table = crate::model::table::Table {
+                row_count: 1,
+                col_count: 1,
+                cells: vec![crate::model::table::Cell {
+                    col_span: 1,
+                    row_span: 1,
+                    width: 20_000,
+                    height,
+                    paragraphs: vec![Paragraph::default()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            table.attr = 1;
+            table.common.treat_as_char = true;
+            table.common.width = 20_000;
+            table.common.height = height;
+            Paragraph {
+                char_count: 9,
+                char_shapes: vec![crate::model::paragraph::CharShapeRef {
+                    start_pos: 0,
+                    char_shape_id: 0,
+                }],
+                controls: vec![Control::Table(Box::new(table))],
+                ..Default::default()
+            }
+        };
+        let styles = unsaved_styles(0.0, 30.0);
+        // 글 문단(줄 16 + 아래 간격 30)으로 쪽을 채우고 남은 자리에 표를 놓는다
+        let lead = ((body - 200.0) / 46.0).floor() as usize;
+        let remaining = body - 46.0 * lead as f64;
+        let pages = |overrun: f64| {
+            let mut paras = vec![unsaved_text_paragraph("글"); lead];
+            paras.push(inline_table(remaining + overrun));
+            typeset_page_count(&paras, &styles)
+        };
+        assert_eq!(pages(-2.0), 1, "아래 간격만 넘치면 같은 쪽");
+        assert_eq!(pages(2.0), 2, "표가 넘치면 다음 쪽");
+    }
+
+    /// 머리말·꼬리말·새 번호처럼 자리를 차지하지 않는 것만 든 문단도 빈 줄 하나를 쓴다
+    #[test]
+    fn unsaved_paragraph_with_only_invisible_controls_keeps_an_empty_line() {
+        let styles = unsaved_styles(0.0, 0.0);
+        let mut para = unsaved_text_paragraph("");
+        para.char_count = 9;
+        let metrics = |p: &Paragraph| {
+            empty_paragraph_fallback_line_metrics(p, &styles, styles.para_styles.first(), false)
+        };
+        let blank = metrics(&para).expect("빈 문단 한 줄");
+        para.controls = vec![Control::PageHide(Default::default())];
+        assert_eq!(metrics(&para), Some(blank));
+        para.controls.push(Control::Table(Default::default()));
+        assert_eq!(metrics(&para), None);
     }
 }

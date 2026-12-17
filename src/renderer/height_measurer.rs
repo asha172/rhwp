@@ -501,6 +501,39 @@ pub fn stored_lineseg_declares_table_split(
     host_vpos > 0 && next_vpos > 0 && next_vpos < host_vpos && next_vpos < declared_h
 }
 
+/// 표 전체 높이 칸이 **쪽에서 나뉜 첫 조각의 높이**인가.
+///
+/// 한글은 쪽에서 나뉜 표를 저장할 때 표 높이 칸에 첫 조각 높이를 적는다. 그러면 칸마다 적힌
+/// 높이를 다 더한 값이 표 높이보다 크다. 우리가 잰 행 높이가 적힌 행 높이와 모두 같은데도
+/// 그 합이 표 높이를 넘으면, 내용을 잘못 잰 것이 아니라 표 높이 칸이 첫 조각의 값이다.
+/// (이식형 33670 성능 표: 행 합 60263, 표 높이 47601 = 그 쪽에 남은 높이)
+pub fn declared_height_is_first_fragment(
+    measured: &MeasuredTable,
+    para: &Paragraph,
+    table: &Table,
+    dpi: f64,
+) -> bool {
+    if !para.line_segs.is_empty() || table.common.height == 0 || measured.row_heights.len() < 2 {
+        return false;
+    }
+    let mut sum = 0.0;
+    for (row, measured_h) in measured.row_heights.iter().enumerate() {
+        let declared = table
+            .cells
+            .iter()
+            .filter(|c| c.row as usize == row && c.row_span == 1 && c.height < 0x8000_0000)
+            .map(|c| c.height)
+            .max()
+            .unwrap_or(0);
+        let declared = hwpunit_to_px(declared as i32, dpi);
+        if declared <= 0.0 || (measured_h - declared).abs() > 0.5 {
+            return false;
+        }
+        sum += declared;
+    }
+    sum > hwpunit_to_px(table.common.height as i32, dpi) + 4.0
+}
+
 /// An auto-sized Word table records no cell height. Its saved outer
 /// height can describe only an earlier fragment, or an unlaid-out default.
 /// Use the fitted text boxes of each row in measurement and paint.
@@ -3934,5 +3967,43 @@ mod tests {
         assert!(!mt.allows_row_break_split());
         mt.page_break = crate::model::table::TablePageBreak::RowBreak;
         assert!(mt.allows_row_break_split());
+    }
+
+    /// 행 높이 합이 표 높이 칸보다 크면 그 칸은 쪽에서 나뉜 첫 조각의 높이다 (33670 성능 표)
+    #[test]
+    fn declared_table_height_smaller_than_its_rows_is_the_first_fragment() {
+        let mut table = make_table_with_cells(2, 1, vec![cell_rs(0, 0, 1), cell_rs(1, 0, 1)]);
+        for cell in &mut table.cells {
+            cell.height = 30_000;
+            cell.width = 10_000;
+        }
+        table.common.height = 47_601;
+        let host = Paragraph::default();
+        let measured = HeightMeasurer::new(DEFAULT_DPI).measure_table(
+            &table,
+            0,
+            0,
+            &ResolvedStyleSet::default(),
+        );
+        let check = |t: &Table, p: &Paragraph, m: &MeasuredTable| {
+            declared_height_is_first_fragment(m, p, t, DEFAULT_DPI)
+        };
+        let mut natural = measured.clone();
+        natural.row_heights = vec![hwpunit_to_px(30_000, DEFAULT_DPI); 2];
+        assert!(check(&table, &host, &natural));
+
+        // 내용이 적힌 높이보다 커서 합이 넘친 것은 첫 조각의 증거가 아니다
+        let mut grown = natural.clone();
+        grown.row_heights[0] += 10.0;
+        assert!(!check(&table, &host, &grown));
+
+        // 줄 기록이 있는 문단과 높이가 맞는 표는 대상이 아니다
+        let saved = Paragraph {
+            line_segs: vec![LineSeg::default()],
+            ..Default::default()
+        };
+        assert!(!check(&table, &saved, &natural));
+        table.common.height = 60_000;
+        assert!(!check(&table, &host, &natural));
     }
 }

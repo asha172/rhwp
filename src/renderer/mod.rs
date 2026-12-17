@@ -131,6 +131,9 @@ pub struct TextStyle {
     pub letter_spacing: f64,
     /// 장평 비율 (1.0 = 100%, 0.8 = 80%)
     pub ratio: f64,
+    /// 띄어쓰기·ASCII 문장부호를 재는 영문 슬롯 (글꼴, 자간 px, 장평). 줄 나눔 측정에만 쓴다.
+    #[serde(skip)]
+    pub latin_slot: Option<Box<(String, f64, f64)>>,
     /// 기본 탭 간격 (px, 0이면 font_size 기반 fallback)
     pub default_tab_width: f64,
     /// 커스텀 탭 정지 목록 (position 오름차순)
@@ -242,6 +245,7 @@ impl Default for TextStyle {
             strikethrough: false,
             letter_spacing: 0.0,
             ratio: 1.0,
+            latin_slot: None,
             default_tab_width: 0.0,
             tab_stops: Vec::new(),
             auto_tab_right: false,
@@ -617,10 +621,13 @@ pub fn corrected_line_metrics(
     if max_fs > 0.0 && raw_lh < max_fs {
         match ls_type {
             LineSpacingType::Percent => {
-                let extra = (max_fs * (ls_val - 100.0) / 100.0).max(0.0);
+                // 100% 아래면 한글은 음수 간격을 저장한다 (33670: 15pt·80% → -300)
+                let extra = (max_fs * (ls_val - 100.0) / 100.0).max(-max_fs);
                 (max_fs, extra)
             }
-            LineSpacingType::Fixed => (ls_val.max(max_fs), 0.0),
+            // 고정값: 한글은 줄높이를 글자 크기로, 나머지를 줄간격으로 저장한다
+            // (표본 0361: 고정 1800·글자 1300 → 줄높이 1300 + 간격 500)
+            LineSpacingType::Fixed => (max_fs, (ls_val - max_fs).max(0.0)),
             LineSpacingType::SpaceOnly => (max_fs, ls_val.max(0.0)),
             LineSpacingType::Minimum => (ls_val.max(max_fs), 0.0),
         }
@@ -930,6 +937,28 @@ pub(crate) fn tac_object_stack_line_metrics(
         lines.push((line_h, 0.0));
     }
     (!lines.is_empty()).then_some(lines)
+}
+
+/// 글자처럼 놓인 개체만 든 문단의 줄 간격(px) — 한글은 개체 높이가 아니라 글자 크기로 정한다.
+/// (이식형 33670: 개체 29325 + 간격 660 = 11pt × 60%) 줄 기록 없는 문단에만 쓴다.
+pub(crate) fn tac_object_leading(
+    para: &crate::model::paragraph::Paragraph,
+    styles: &style_resolver::ResolvedStyleSet,
+    para_style: Option<&style_resolver::ResolvedParaStyle>,
+) -> f64 {
+    let id = para
+        .char_shape_id_at(0)
+        .or_else(|| para.char_shapes.first().map(|c| c.char_shape_id))
+        .unwrap_or(0) as usize;
+    let fs = styles.char_styles.get(id).map_or(0.0, |c| c.font_size);
+    if fs <= 0.0 || styles.hwp3_variant {
+        return 0.0;
+    }
+    let (val, ty) = para_style.map_or(
+        (160.0, crate::model::style::LineSpacingType::Percent),
+        |s| (s.line_spacing, s.line_spacing_type),
+    );
+    corrected_line_metrics(0.0, 0.0, fs, ty, val).1
 }
 
 /// HWPUNIT을 픽셀로 변환
@@ -1738,5 +1767,22 @@ mod tests {
         assert_eq!(format_number(2, NumberFormat::HangulGaNaDa), "나");
         assert_eq!(format_number(1, NumberFormat::HangulNumber), "일");
         assert_eq!(format_number(12, NumberFormat::HangulNumber), "십이");
+    }
+
+    /// 한글 저장값: 고정 1800·글자 1300 → 줄높이 1300 + 간격 500, 15pt·80% → 간격 -300
+    #[test]
+    fn unsaved_line_metrics_match_the_values_hancom_stores() {
+        use crate::model::style::LineSpacingType::{Fixed, Percent};
+        assert_eq!(
+            corrected_line_metrics(0.0, 0.0, 13.0, Fixed, 18.0),
+            (13.0, 5.0)
+        );
+        assert_eq!(
+            corrected_line_metrics(0.0, 0.0, 13.0, Fixed, 10.0),
+            (13.0, 0.0)
+        );
+        let (height, spacing) = corrected_line_metrics(0.0, 0.0, 15.0, Percent, 80.0);
+        assert_eq!(height, 15.0);
+        assert!((spacing + 3.0).abs() < 1e-9, "{spacing}");
     }
 }
