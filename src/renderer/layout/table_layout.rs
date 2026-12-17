@@ -7292,6 +7292,97 @@ impl LayoutEngine {
         Some(hwpunit_to_px(line_bottom, self.dpi) + 1.0)
     }
 
+    fn saved_paragraph_pitch_crosses_cut(
+        &self,
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+        end: usize,
+        avail_height: f64,
+    ) -> bool {
+        let first = &units[start];
+        let previous = &units[end - 1];
+        let next = &units[end];
+        if !first.hard_break_before
+            || next.vis_start != 0
+            || !next.has_content
+            || next.nested_row.is_some()
+            || previous.para_idx == next.para_idx
+            || previous.vis_end != previous.vis_start + 1
+            || units[start + 1..end].iter().any(|unit| unit.hard_break_before)
+        {
+            return false;
+        }
+
+        let (Some(first_line), Some(last_line), Some(next_line)) = (
+            Self::stored_cell_unit_line(cell, first),
+            Self::stored_cell_unit_line(cell, previous),
+            Self::stored_cell_unit_line(cell, next),
+        ) else {
+            return false;
+        };
+        if first_line.vertical_pos != 0
+            || next_line.vertical_pos != 0
+            || last_line.vertical_pos <= 0
+            || next_line.line_spacing <= 0
+        {
+            return false;
+        }
+        let avail = i64::from(crate::renderer::px_to_hwpunit(avail_height, self.dpi));
+        let box_end = i64::from(last_line.vertical_pos)
+            + i64::from(last_line.line_height)
+            + i64::from(last_line.line_spacing)
+            + i64::from(next_line.line_height);
+        box_end <= avail && box_end + i64::from(next_line.line_spacing) > avail
+    }
+
+    fn saved_initial_cell_origin_cut_height(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+        end: usize,
+    ) -> Option<f64> {
+        if start != 0
+            || end == 0
+            || table.row_count != 1
+            || table.col_count != 1
+            || table.page_break != TablePageBreak::RowBreak
+            || !is_para_topbottom_float(&table.common)
+        {
+            return None;
+        }
+        let next = units.get(end)?;
+        let tail = &units[end - 1];
+        if next.vis_start != 0
+            || next.para_idx != tail.para_idx + 1
+            || next.empty_spacer
+            || !next.has_content
+        {
+            return None;
+        }
+        let origin = Self::stored_cell_unit_line(cell, &units[0])?;
+        let restart = Self::stored_cell_unit_line(cell, next)?;
+        let last = Self::stored_cell_unit_line(cell, tail)?;
+        if origin.vertical_pos <= 0
+            || restart.vertical_pos != origin.vertical_pos
+            || last.vertical_pos <= restart.vertical_pos
+            || last.line_height <= 0
+        {
+            return None;
+        }
+
+        // Confirm the positive restart using the stored frame height.
+        let extent = hwpunit_to_px(last.vertical_pos.checked_add(last.line_height)?, self.dpi);
+        let (_, _, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
+        let declared = hwpunit_to_px(signed_hwpunit(table.common.height), self.dpi);
+        let matches_frame =
+            (extent + pad_top + pad_bottom - declared).abs() < hwpunit_to_px(1, self.dpi) * 0.5;
+        (matches_frame && !units[..=end].iter().any(|unit| unit.nested_row.is_some()))
+            .then_some(extent)
+    }
+
     fn saved_height_before_nested_page_start(
         &self,
         cell: &crate::model::table::Cell,
@@ -7395,6 +7486,65 @@ impl LayoutEngine {
             next.para_idx == para_idx
                 && Self::nested_continuation_matches_saved_wrapper_page(cell, previous, next)
         })
+    }
+
+    pub(super) fn nested_terminal_text_flow(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        start: usize,
+        end: usize,
+    ) -> Option<(f64, f64)> {
+        use crate::model::paragraph::LineSeg;
+
+        if start == 0 || table.page_break != TablePageBreak::RowBreak || table.common.treat_as_char {
+            return None;
+        }
+        let units = self.cell_units(cell, table, styles);
+        let first = units.get(start)?;
+        if end < units.len() || first.para_idx != 0
+            || first.nested_row? == 0 || first.nested_row_frag_offset > 0.5
+        {
+            return None;
+        }
+
+        // An inner table continued at a whole row can end with plain
+        // paragraphs whose saved positions belong to this final fragment.
+        let [host, spacer, tail @ ..] = cell.paragraphs.as_slice() else {
+            return None;
+        };
+        let [Control::Table(nested)] = host.controls.as_slice() else {
+            return None;
+        };
+        if !host.text.trim().is_empty() || !spacer.text.trim().is_empty()
+            || !spacer.controls.is_empty() || tail.is_empty()
+        {
+            return None;
+        }
+        let mut previous_end = 0_i32;
+        for para in std::iter::once(spacer).chain(tail) {
+            if para.line_segs.is_empty() || !para.controls.is_empty() {
+                return None;
+            }
+            for line in &para.line_segs {
+                if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                    || line.vertical_pos < previous_end || line.line_height <= 0
+                {
+                    return None;
+                }
+                previous_end = line.vertical_pos.checked_add(line.line_height)?;
+            }
+        }
+        if spacer.line_segs[0].vertical_pos <= 0 || tail.last()?.text.trim().is_empty() {
+            return None;
+        }
+
+        let margin = hwpunit_to_px(
+            i32::from(nested.outer_margin_top) + i32::from(nested.outer_margin_bottom),
+            self.dpi,
+        );
+        Some((margin, margin + hwpunit_to_px(previous_end, self.dpi)))
     }
 
     /// [Task #993] 분할 표 행 컷을 전진시킨다 — 분할 표 페이지네이션의 단일 권위 함수.
@@ -7522,6 +7672,27 @@ impl LayoutEngine {
                     && self
                         .saved_plain_float_cut_height(table, cell, &units, start, j)
                         .is_some_and(|height| height <= avail_height)
+                {
+                    hit_hard_break = true;
+                    break;
+                }
+                // Between two saved page starts, the new paragraph's first
+                // box may fit while its full line pitch crosses the page.
+                // Discarding that reset would paint the paragraph one page early.
+                if j > start
+                    && u.hard_break_before
+                    && relaxed_hard_break
+                    && table.row_count == 1
+                    && table.col_count == 1
+                    && is_para_topbottom_float(&table.common)
+                    && self.saved_paragraph_pitch_crosses_cut(cell, &units, start, j, avail_height)
+                {
+                    hit_hard_break = true;
+                    break;
+                }
+                if self
+                    .saved_initial_cell_origin_cut_height(table, cell, &units, start, j)
+                    .is_some_and(|height| height <= avail_height)
                 {
                     hit_hard_break = true;
                     break;
@@ -7658,6 +7829,11 @@ impl LayoutEngine {
                 h_extent = h_extent.max(saved_height);
             }
             if let Some(saved_height) = self.saved_plain_float_cut_height(table, cell, &units, start, j) {
+                h_extent = h_extent.max(saved_height);
+            }
+            if let Some(saved_height) =
+                self.saved_initial_cell_origin_cut_height(table, cell, &units, start, j)
+            {
                 h_extent = h_extent.max(saved_height);
             }
             if h_extent > consumed_height {
@@ -9105,6 +9281,14 @@ impl LayoutEngine {
             {
                 content = content.max(saved_height);
             }
+            if let Some(saved_height) =
+                self.saved_initial_cell_origin_cut_height(table, cell, &units, su, eu)
+            {
+                content = content.max(saved_height);
+            }
+            if let Some((_, extent)) = self.nested_terminal_text_flow(cell, table, styles, su, eu) {
+                content = content.max(extent);
+            }
             let (_, _, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
             let has_visible_cut = units[su..eu]
                 .iter()
@@ -9938,6 +10122,67 @@ mod row_cut_tests {
         let r2 = eng.advance_row_cut(&t, 0, &r.end_cut, 1000.0, &styles);
         assert_eq!(r2.end_cut, vec![5]);
         assert!(r2.fully_consumed);
+    }
+
+    #[test]
+    fn saved_paragraph_start_waits_for_its_full_pitch_in_a_continued_table() {
+        let engine = LayoutEngine::new(96.0);
+        let styles = ResolvedStyleSet::default();
+        let earlier_page = visible_text_para(8, 0);
+        let mut continuation = visible_text_para(4, 0);
+        continuation.line_segs[3].vertical_pos = 9_000;
+        let mut next_heading = visible_text_para(1, 0);
+        next_heading.line_segs[0].line_spacing = 600;
+        let after_heading = visible_text_para(1, 1_800);
+        let mut table = rowbreak_table(vec![cell(
+            0,
+            0,
+            vec![earlier_page, continuation, next_heading, after_heading],
+        )]);
+        table.common.text_wrap = TextWrap::TopAndBottom;
+        table.common.vert_rel_to = VertRelTo::Para;
+
+        // The 152px box fits. The stored pitch extends to 160px.
+        let cut = engine.advance_row_cut(&table, 0, &[8], 156.0, &styles);
+        assert_eq!(cut.end_cut, vec![12]);
+        assert!(cut.hit_hard_break);
+        let next_cut = engine.advance_row_cut(&table, 0, &cut.end_cut, 156.0, &styles);
+        assert_eq!(next_cut.end_cut, vec![14]);
+
+        let full_pitch = engine.advance_row_cut(&table, 0, &[8], 160.0, &styles);
+        assert_eq!(full_pitch.end_cut, vec![14]);
+    }
+
+    #[test]
+    fn positive_cell_origin_restarts_at_the_saved_first_frame_boundary() {
+        let styles = ResolvedStyleSet::default();
+        let mut table = rowbreak_table(vec![cell(
+            0,
+            0,
+            vec![
+                visible_text_para(1, 1000),
+                visible_text_para(1, 2200),
+                visible_text_para(1, 1000),
+                visible_text_para(1, 2200),
+            ],
+        )]);
+        table.common = CommonObjAttr {
+            height: 3400,
+            text_wrap: TextWrap::TopAndBottom,
+            vert_rel_to: VertRelTo::Para,
+            ..Default::default()
+        };
+
+        let engine = LayoutEngine::new(96.0);
+        let saved = engine.advance_row_cut(&table, 0, &[], 100.0, &styles);
+        assert_eq!(saved.end_cut, vec![2]);
+        assert!(saved.hit_hard_break);
+
+        table.common.height += 100;
+        let engine = LayoutEngine::new(96.0);
+        let mismatched = engine.advance_row_cut(&table, 0, &[], 100.0, &styles);
+        assert_eq!(mismatched.end_cut, vec![4]);
+        assert!(!mismatched.hit_hard_break);
     }
 
     #[test]

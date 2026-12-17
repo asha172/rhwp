@@ -2197,9 +2197,18 @@ impl LayoutEngine {
                 expand_clip(&mut clip, child);
             }
             let body_bottom = body_bbox.y + body_bbox.height;
-            let max_bottom = body_bottom + 10.0;
-            if clip.y + clip.height > max_bottom {
-                clip.height = max_bottom - clip.y;
+            let normal_bottom = body_bottom + 10.0;
+            if clip.y + clip.height > normal_bottom {
+                // Like upstream #3127, preserve flow painted in the page margins.
+                // Only a complete inline table backed by its stored host line may
+                // extend the old limit here. Split cells and floating objects can
+                // contain off-page content that is intentionally clipped.
+                let max_bottom = self
+                    .stored_inline_table_bottom(&body_node, paragraphs)
+                    .unwrap_or(normal_bottom)
+                    .min(layout.page_height)
+                    .max(normal_bottom);
+                clip.height = clip.height.min(max_bottom - clip.y);
             }
             body_node.node_type = RenderNodeType::Body {
                 clip_rect: Some(clip),
@@ -2261,6 +2270,39 @@ impl LayoutEngine {
         tree.root.children.push(footer_node);
 
         tree
+    }
+
+    fn stored_inline_table_bottom(
+        &self,
+        node: &RenderNode,
+        paragraphs: &[Paragraph],
+    ) -> Option<f64> {
+        if let RenderNodeType::Table(ref rendered) = node.node_type {
+            let para = paragraphs.get(rendered.para_index?)?;
+            let [Control::Table(table)] = para.controls.as_slice() else {
+                return None;
+            };
+            let [line] = para.line_segs.as_slice() else {
+                return None;
+            };
+            let height = i32::try_from(table.common.height).ok()?;
+            let margin = i32::from(table.outer_margin_top) + i32::from(table.outer_margin_bottom);
+            if rendered.control_index != Some(0)
+                || rendered.row_count != table.row_count
+                || !table.common.treat_as_char
+                || table.page_break != crate::model::table::TablePageBreak::None
+                || line.vertical_pos != 0
+                || height <= 0
+                || height.checked_add(margin) != Some(line.line_height)
+            {
+                return None;
+            }
+            return Some(node.bbox.y + node.bbox.height.min(hwpunit_to_px(height, self.dpi)));
+        }
+        node.children
+            .iter()
+            .filter_map(|child| self.stored_inline_table_bottom(child, paragraphs))
+            .reduce(f64::max)
     }
 
     /// 머리말/꼬리말 문단을 해당 영역에 레이아웃한다.
@@ -4651,6 +4693,7 @@ impl LayoutEngine {
                         multi_col_width,
                         y_offset,
                         prev_tac_seg_applied,
+                        false,
                         wrap_around_paras,
                         &col_content.wrap_anchors,
                     );
@@ -5363,6 +5406,7 @@ impl LayoutEngine {
                 multi_col_width,
                 y_offset,
                 prev_tac_seg_applied,
+                item_ordinal + 1 == col_content.items.len(),
                 wrap_around_paras,
                 &col_content.wrap_anchors,
             );
@@ -5681,6 +5725,7 @@ impl LayoutEngine {
         multi_col_width: Option<i32>,
         mut y_offset: f64,
         prev_tac_seg_applied: bool,
+        last_in_column: bool,
         wrap_around_paras: &[super::pagination::WrapAroundPara],
         wrap_anchors: &std::collections::HashMap<usize, super::pagination::WrapAnchorRef>,
     ) -> (f64, bool) {
@@ -6128,6 +6173,7 @@ impl LayoutEngine {
                     *end_cut_is_block,
                     &ctx,
                     y_offset,
+                    last_in_column,
                 );
             }
             PageItem::Shape {
@@ -7490,6 +7536,7 @@ impl LayoutEngine {
         end_cut_is_block: bool,
         ctx: &ColumnItemCtx,
         mut y_offset: f64,
+        last_in_column: bool,
     ) -> f64 {
         let ColumnItemCtx {
             page_content,
@@ -7684,6 +7731,7 @@ impl LayoutEngine {
             pt_mt,
             word_flow_rows,
             false,
+            last_in_column,
         );
         if render_deferred_rowbreak_host_text_after {
             if let Some(para) = paragraphs.get(para_index) {

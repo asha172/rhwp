@@ -179,6 +179,7 @@ impl LayoutEngine {
         v_edges: &mut Vec<Vec<Option<BorderLine>>>,
         measured_table: Option<&MeasuredTable>,
         clamp_header_negative_para_offset: bool,
+        last_in_column: bool,
     ) {
         for (cell_idx, cell) in table.cells.iter().enumerate() {
             let cell_row = cell.row as usize;
@@ -608,6 +609,10 @@ impl LayoutEngine {
                 }
             };
 
+            let nested_terminal_text = cut_units.and_then(|(start, end)| {
+                self.nested_terminal_text_flow(cell, table, styles, start, end)
+            });
+
             // 수직 정렬
             use crate::model::table::VerticalAlign;
             // [Task #697 후속] 분할 행이라도 이 셀의 line_ranges 가 셀의 모든 paragraph line 을
@@ -622,7 +627,9 @@ impl LayoutEngine {
             } else {
                 false
             };
-            let effective_align = if (is_in_split_row || is_rowbreak_straddle) && cell_was_split {
+            let effective_align = if nested_terminal_text.is_some()
+                || ((is_in_split_row || is_rowbreak_straddle) && cell_was_split)
+            {
                 VerticalAlign::Top
             } else {
                 cell.vertical_align
@@ -783,6 +790,18 @@ impl LayoutEngine {
                         if target_top > current_top {
                             para_y += target_top - current_top;
                         }
+                    }
+                }
+
+                if let Some((margin, _)) = nested_terminal_text {
+                    if let Some(line) = (cp_idx > 0).then(|| para.line_segs.get(start_line)).flatten() {
+                        let spacing_before = styles
+                            .para_styles
+                            .get(para.para_shape_id as usize)
+                            .map_or(0.0, |style| style.spacing_before);
+                        para_y = text_y_start + margin
+                            + hwpunit_to_px(line.vertical_pos, self.dpi)
+                            - spacing_before;
                     }
                 }
 
@@ -1678,6 +1697,23 @@ impl LayoutEngine {
                                             || s.visible_height + 0.5 < nested_h
                                     });
 
+                                    let nested_y = if nested_terminal_text.is_some() && cp_idx == 0 {
+                                        // The first saved paragraph after the grid records where
+                                        // its terminal fragment ends, even though some complete
+                                        // rows were already rendered on an earlier page.
+                                        split_ref
+                                            .and_then(|split| {
+                                                let next = cell.paragraphs.get(1)?.line_segs.first()?;
+                                                Some(text_y_start
+                                                    + hwpunit_to_px(next.vertical_pos, self.dpi)
+                                                    - split.visible_height)
+                                            })
+                                            .filter(|&y| y >= nested_y)
+                                            .unwrap_or(nested_y)
+                                    } else {
+                                        nested_y
+                                    };
+                                    let ctrl_area = LayoutRect { y: nested_y, ..ctrl_area };
                                     let nested_ctx = cell_context_opt.as_ref().map(|ctx| {
                                         let mut new_ctx = ctx.clone();
                                         new_ctx.path.push(CellPathEntry {
@@ -1766,6 +1802,23 @@ impl LayoutEngine {
                 }
             }
 
+            if last_in_column
+                && is_split_end_row
+                && table.row_count == 1
+                && table.col_count == 1
+                && super::is_para_topbottom_float(&table.common)
+                && matches!(table.page_break, crate::model::table::TablePageBreak::RowBreak)
+                && cell.text_direction == 0
+            {
+                self.keep_saved_last_cut_line(
+                    &mut cell_node,
+                    &cell.paragraphs,
+                    cell_y + pad_top,
+                    pad_bottom,
+                    column_bottom,
+                );
+            }
+
             // 각주 참조 번호
             for para in &cell.paragraphs {
                 self.add_footnote_superscripts(tree, &mut cell_node, para, styles);
@@ -1799,6 +1852,85 @@ impl LayoutEngine {
         }
     }
 
+    /// The last line before a stored page reset can outlive the estimated cut
+    /// height. Use its saved position if the line and its preceding object both
+    /// fit inside the already placed table frame.
+    fn keep_saved_last_cut_line(
+        &self,
+        node: &mut RenderNode,
+        paragraphs: &[Paragraph],
+        content_top: f64,
+        bottom_padding: f64,
+        frame_bottom: f64,
+    ) {
+        let has_text = |line: &RenderNode| {
+            matches!(line.node_type, RenderNodeType::TextLine(_))
+                && line.children.iter().any(|child| {
+                    matches!(&child.node_type, RenderNodeType::TextRun(run) if !run.text.trim().is_empty())
+                })
+        };
+        let Some(index) = node.children.iter().rposition(has_text) else {
+            return;
+        };
+        let line = &node.children[index];
+        if line.bbox.y + line.bbox.height <= node.bbox.y + node.bbox.height + 0.5 {
+            return;
+        }
+        let RenderNodeType::TextLine(ref text_line) = line.node_type else {
+            return;
+        };
+        let Some(para_idx) = text_line.para_index else {
+            return;
+        };
+        let Some(para) = paragraphs.get(para_idx) else {
+            return;
+        };
+        let [saved] = para.line_segs.as_slice() else {
+            return;
+        };
+        let reset = paragraphs[para_idx + 1..]
+            .iter()
+            .find(|p| !p.text.trim().is_empty() || !p.controls.is_empty())
+            .and_then(|p| p.line_segs.first())
+            .is_some_and(|next| next.vertical_pos >= 0 && next.vertical_pos < saved.vertical_pos);
+        if !reset || !para.controls.is_empty() || saved.line_height <= 0 {
+            return;
+        }
+        let top = content_top + hwpunit_to_px(saved.vertical_pos, self.dpi);
+        let bottom = top + line.bbox.height + bottom_padding;
+        if top > line.bbox.y || bottom > frame_bottom {
+            return;
+        }
+        let before = &node.children[..index];
+        let picture = before.iter().rposition(|child| {
+            matches!(&child.node_type, RenderNodeType::Image(image)
+                if image.cell_para_index == para_idx.checked_sub(1)
+                    && image.transform.rotation == 0.0
+                    && image.text_wrap == Some(crate::model::shape::TextWrap::TopAndBottom))
+        });
+        let earlier_bottom = |limit: usize| before[..limit].iter()
+            .filter(|child| has_text(child) || matches!(child.node_type, RenderNodeType::Image(_) | RenderNodeType::Table(_)))
+            .map(|child| child.bbox.y + child.bbox.height)
+            .fold(node.bbox.y, f64::max);
+        if let Some(i) = picture {
+            let picture_y = before[i].bbox.y.min(top - before[i].bbox.height - 1.0);
+            if earlier_bottom(i) > picture_y || before[i + 1..].iter().any(has_text) {
+                return;
+            }
+            node.children[i].bbox.y = picture_y;
+        } else if earlier_bottom(index) > top {
+            return;
+        }
+
+        let line = &mut node.children[index];
+        let shift = top - line.bbox.y;
+        line.bbox.y = top;
+        for run in &mut line.children {
+            run.bbox.y += shift;
+        }
+        node.bbox.height = node.bbox.height.max(bottom - node.bbox.y);
+    }
+
     /// 표의 일부 행만 레이아웃한다 (페이지 분할).
     ///
     /// `start_row..end_row` 범위의 행만 렌더링한다.
@@ -1829,6 +1961,7 @@ impl LayoutEngine {
         measured_table: Option<&MeasuredTable>,
         word_flow_rows: bool,
         clamp_header_negative_para_offset: bool,
+        last_in_column: bool,
     ) -> f64 {
         let para = match paragraphs.get(para_index) {
             Some(p) => p,
@@ -2392,7 +2525,22 @@ impl LayoutEngine {
             &mut v_edges,
             measured_table,
             clamp_header_negative_para_offset,
+            last_in_column,
         );
+
+        let partial_table_height = if last_in_column && row_count == 1 && col_count == 1 {
+            let height = table_node
+                .children
+                .iter()
+                .find(|child| matches!(child.node_type, RenderNodeType::TableCell(_)))
+                .map_or(partial_table_height, |cell| {
+                    cell.bbox.height.max(partial_table_height)
+                });
+            grid_row_y[1] = height;
+            height
+        } else {
+            partial_table_height
+        };
 
         // 엣지 기반 테두리 렌더링
         table_node.children.extend(render_edge_borders(

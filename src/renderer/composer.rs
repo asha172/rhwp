@@ -548,21 +548,27 @@ fn compose_lines(para: &Paragraph) -> Vec<ComposedLine> {
             }
             let line_text: String = chars[offset..end].iter().collect();
             let is_last_line = end >= total;
-            // [#2279] 주의: 이 폴백은 문단의 CharShapeRef 를 무시하고 단일
-            // default_style run 을 만든다(혼합 크기 문단이 전 줄 최대 크기로
-            // 측정·렌더). 본문 경로는 recompose_for_body_width 가
-            // restyle_fallback_runs_by_char_shapes 로 정합한다 — 셀 경로는 기존
-            // 폭 보정망(#2070 사다리)이 이 단일 스타일 위에서 교정돼 있어
-            // 전면 교체 시 80168 pi=1056/1245 급 회귀(#2279 실측).
-            lines.push(ComposedLine {
-                runs: split_runs_by_lang(vec![ComposedTextRun {
+            let runs = if para.char_shapes.len() > 1 && para.char_offsets.len() == total {
+                // Missing line positions do not invalidate the source font runs.
+                split_by_char_shapes(
+                    &line_text,
+                    offset,
+                    end,
+                    &para.char_offsets,
+                    &para.char_shapes,
+                )
+            } else {
+                split_runs_by_lang(vec![ComposedTextRun {
                     text: line_text,
                     char_style_id: default_style_id,
                     lang_index: 0,
                     char_overlap: None,
                     footnote_marker: None,
                     display_text: None,
-                }]),
+                }])
+            };
+            lines.push(ComposedLine {
+                runs,
                 line_height: 400,
                 baseline_distance: 320,
                 segment_width: 0,

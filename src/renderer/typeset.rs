@@ -47,6 +47,7 @@ struct BlockTableRowScan {
     split_end_cut: Vec<usize>,
     split_end_limit: f64,
     retained_saved_small_row_cut: bool,
+    starts_saved_first_row_band: bool,
 }
 
 /// [#2085] 표 행-스캔의 조각-스코프 읽기 스칼라 묶음.
@@ -54,6 +55,7 @@ struct BlockTableRowScan {
 struct BlockRowScanVars {
     cursor_row: usize,
     start_cut_is_block: bool,
+    from_saved_first_row_band: bool,
     row_count: usize,
     cs: f64,
     can_intra_split: bool,
@@ -14761,6 +14763,7 @@ impl TypesetEngine {
         let BlockRowScanVars {
             cursor_row,
             start_cut_is_block,
+            from_saved_first_row_band,
             row_count,
             cs,
             can_intra_split,
@@ -14781,6 +14784,7 @@ impl TypesetEngine {
             mut split_end_cut,
             mut split_end_limit,
             mut retained_saved_small_row_cut,
+            mut starts_saved_first_row_band,
         } = scan;
         let unsaved_lines = crate::renderer::height_measurer::table_has_no_stored_lines(table);
         let mut r = cursor_row;
@@ -14935,7 +14939,9 @@ impl TypesetEngine {
                             &[],
                             styles,
                         ) + cs * block_size.saturating_sub(1) as f64;
-                        if unsaved_lines && !blk_start_cut.is_empty() {
+                        let use_stacked_rows =
+                            unsaved_lines || (r == cursor_row && from_saved_first_row_band);
+                        if use_stacked_rows && !blk_start_cut.is_empty() {
                             // 이어지는 조각은 남은 행이 세로로 쌓인 높이다. 가장 긴 칸 하나로
                             // 재면 뒤따르는 내용이 쪽 아래로 밀려 안 보인다 (33670 성능 표:
                             // 한글 41.9+69.1+69.1, 가장 긴 칸 65.4).
@@ -15039,8 +15045,27 @@ impl TypesetEngine {
                 // block_h 420.0 > 잔여 79.2 통이월로 쪽 하단 방치 -> +1쪽, 한글
                 // PDF p2 는 rows 8..9 수용 실측) — fully 오판 여부와 무관하게
                 // 기각 경계 전체로 오프셋 재시도를 확장한다.
+                let outer_margins = hwpunit_to_px(
+                    i32::from(table.outer_margin_top.max(0))
+                        + i32::from(table.outer_margin_bottom.max(0)),
+                    self.dpi,
+                );
+                // A stored first fragment closing at the body edge can end
+                // inside the first row of this block. Later rows then have no
+                // space on this page even when each cell fits independently.
+                let stored_first_row_band = !is_continuation
+                    && protected
+                    && genuinely_page_larger
+                    && table.repeat_header
+                    && mt.has_header_cells
+                    && is_para_topbottom_float(&table.common)
+                    && signed_hwpunit(table.common.vertical_offset) > 0
+                    && stored_float_fragment_height > row_top
+                    && stored_float_fragment_height <= avail_for_rows
+                    && avail_for_rows - stored_float_fragment_height <= outer_margins
+                    && cut_row_h[b_start] > budget;
                 let mut band_fill = None;
-                if (res.fully_consumed || !allow_block_split)
+                if (res.fully_consumed || !allow_block_split || stored_first_row_band)
                     && mt.allows_row_break_split()
                     && can_intra_split
                     && !rowbreak_use_row_offsets
@@ -15069,6 +15094,8 @@ impl TypesetEngine {
                             })
                             .fold(0.0f64, f64::max);
                         ((budget - padding).max(0.0), 0.5)
+                    } else if stored_first_row_band {
+                        (stored_float_fragment_height - row_top, MIN_TOP_KEEP_PX)
                     } else {
                         (budget, MIN_TOP_KEEP_PX)
                     };
@@ -15142,6 +15169,8 @@ impl TypesetEngine {
                     split_end_cut = cut_res.end_cut.clone();
                     split_end_limit = cut_res.consumed_height;
                     split_block_start = Some(b_start);
+                    starts_saved_first_row_band = (stored_first_row_band && band_fill.is_some())
+                        || (r == cursor_row && from_saved_first_row_band);
                     let split_total = if use_offsets {
                         // [#2287] 오프셋(밴드) 컷의 페이지 소비 권위는 컷 워크의
                         // consumed_height(예산 내 가시 밴드)다. per-row 합산
@@ -15602,6 +15631,7 @@ impl TypesetEngine {
             split_end_cut,
             split_end_limit,
             retained_saved_small_row_cut,
+            starts_saved_first_row_band,
         }
     }
 
@@ -16805,6 +16835,7 @@ impl TypesetEngine {
         // [Task #1025] 현재 start_cut 이 rowspan 블록-셀 인덱스인지(직전 블록 분할의
         // 연속분). PartialTable.is_block_split 로 렌더러에 전달.
         let mut start_cut_is_block = false;
+        let mut from_saved_first_row_band = false;
 
         while cursor_row < row_count {
             let saved_first_fragment_top = saved_first_fragment_origin
@@ -17055,6 +17086,7 @@ impl TypesetEngine {
                 mut split_end_cut,
                 mut split_end_limit,
                 mut retained_saved_small_row_cut,
+                mut starts_saved_first_row_band,
             } = self.scan_block_table_split_rows(
                 st,
                 &layout_engine,
@@ -17067,6 +17099,7 @@ impl TypesetEngine {
                 BlockRowScanVars {
                     cursor_row,
                     start_cut_is_block,
+                    from_saved_first_row_band,
                     row_count,
                     cs,
                     can_intra_split,
@@ -17087,6 +17120,7 @@ impl TypesetEngine {
                     split_end_cut: Vec::new(),
                     split_end_limit: 0.0,
                     retained_saved_small_row_cut: false,
+                    starts_saved_first_row_band: false,
                 },
             );
             if end_row <= cursor_row {
@@ -17131,6 +17165,7 @@ impl TypesetEngine {
                     BlockRowScanVars {
                         cursor_row,
                         start_cut_is_block,
+                        from_saved_first_row_band,
                         row_count,
                         cs,
                         can_intra_split,
@@ -17151,6 +17186,7 @@ impl TypesetEngine {
                         split_end_cut: Vec::new(),
                         split_end_limit: 0.0,
                         retained_saved_small_row_cut: false,
+                        starts_saved_first_row_band: false,
                     },
                 );
                 if std::env::var("RHWP_DIAG_SCAN").is_ok() {
@@ -17165,6 +17201,7 @@ impl TypesetEngine {
                 split_end_cut = rescan.split_end_cut;
                 split_end_limit = rescan.split_end_limit;
                 retained_saved_small_row_cut = rescan.retained_saved_small_row_cut;
+                starts_saved_first_row_band = rescan.starts_saved_first_row_band;
                 if end_row <= cursor_row {
                     end_row = cursor_row + 1;
                 }
@@ -17326,6 +17363,7 @@ impl TypesetEngine {
             st.advance_column_or_new_page();
 
             // 커서 전진 — [Task #993] 컷은 절대 유닛 인덱스이므로 누적 없이 대입.
+            from_saved_first_row_band = starts_saved_first_row_band;
             if split_end_limit > 0.0 {
                 // [Task #1025] 블록 분할이면 커서를 블록 시작 행으로(end_row-1 아님).
                 cursor_row = split_block_start.unwrap_or(end_row - 1);

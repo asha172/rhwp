@@ -1,6 +1,33 @@
 use super::*;
 use crate::model::paragraph::{CharShapeRef, LineSeg, Paragraph};
 
+#[test]
+fn missing_line_segments_keep_character_style_boundaries() {
+    let paragraph = Paragraph {
+        text: "가나 다라".to_string(),
+        char_offsets: vec![0, 1, 2, 3, 4],
+        char_shapes: vec![
+            CharShapeRef {
+                start_pos: 0,
+                char_shape_id: 5,
+            },
+            CharShapeRef {
+                start_pos: 3,
+                char_shape_id: 6,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let composed = compose_paragraph(&paragraph);
+    let runs: Vec<_> = composed.lines[0]
+        .runs
+        .iter()
+        .map(|run| (run.text.as_str(), run.char_style_id))
+        .collect();
+    assert_eq!(runs, vec![("가나 ", 5), ("다라", 6)]);
+}
+
 /// 단일 줄, 단일 스타일 문단
 #[test]
 fn test_compose_single_line_single_style() {
