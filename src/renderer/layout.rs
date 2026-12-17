@@ -28,7 +28,7 @@ use crate::model::control::Control;
 use crate::model::footnote::{FootnoteShape, NumberFormat};
 use crate::model::header_footer::MasterPage;
 use crate::model::page::{PageBorderBasis, PageBorderFill};
-use crate::model::paragraph::Paragraph;
+use crate::model::paragraph::{LineSeg, Paragraph};
 use crate::model::shape::{
     Caption, CaptionDirection, CommonObjAttr, HorzAlign, HorzRelTo, ShapeObject, TextWrap,
     VertAlign, VertRelTo,
@@ -8484,10 +8484,40 @@ impl LayoutEngine {
                             } else {
                                 pic_y
                             };
+                            // A saved full-band picture carried from an earlier host
+                            // owns the page top and reserves its height before text.
+                            let carried_square = if control_index == 0
+                                && (y_offset - col_area.y).abs() < 0.5
+                                && page_content.column_contents.len() == 1
+                                && matches!(page_content.column_contents[0].items.as_slice(),
+                                    [PageItem::Shape { para_index: anchor, control_index: 0 },
+                                     PageItem::FullParagraph { para_index: following }, ..]
+                                    if *anchor == para_index && *following > para_index + 1)
+                            {
+                                super::float_placement::saved_square_picture_band(
+                                    para,
+                                    px_to_hwpunit(col_area.width, self.dpi),
+                                )
+                                .filter(|&(_, height)| {
+                                    let following = page_content.column_contents[0].items[1].para_index();
+                                    paragraphs[following].line_segs.first().is_some_and(|line| {
+                                        line.vertical_pos == height
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            let (pic_x, pic_y, pic_width) = carried_square.map_or(
+                                (col_area.x, pic_y, col_area.width),
+                                |(indent, _)| {
+                                    let indent = hwpunit_to_px(indent, self.dpi);
+                                    (col_area.x + indent, col_area.y, col_area.width - indent)
+                                },
+                            );
                             let pic_container = LayoutRect {
-                                x: col_area.x,
+                                x: pic_x,
                                 y: pic_y,
-                                width: col_area.width,
+                                width: pic_width,
                                 height: col_area.height - (pic_y - col_area.y),
                             };
                             let saved_y_offset = y_offset;
@@ -8691,6 +8721,20 @@ impl LayoutEngine {
                                     }
                                 }
                             }
+                            // A saved leading gap puts the frame before the visible host
+                            // lines. Painting the frame must retain those lines' advance.
+                            if restricted_top_bottom
+                                && vpos_accounts_for_height
+                                && para_has_visible_text(para)
+                                && para.line_segs.first().is_some_and(|line| {
+                                    let stored_y = col_area.y
+                                        + hwpunit_to_px(line.vertical_pos, self.dpi);
+                                    line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                                        && (pic_y - stored_y).abs() <= 0.5
+                                })
+                            {
+                                result_y = result_y.max(saved_y_offset);
+                            }
                             // Square wrap + Para-relative: 그림 높이로 column y를 밀지 않는다.
                             // 텍스트는 그림 옆에 segment_width로 제어되어 흐르므로
                             // 후속 문단은 앵커 단락 직후(shape item y_offset)부터 시작해야 한다.
@@ -8702,7 +8746,9 @@ impl LayoutEngine {
                                     crate::model::shape::VertRelTo::Para
                                 )
                             {
-                                result_y = y_offset;
+                                result_y = carried_square.map_or(y_offset, |(_, height)| {
+                                    col_area.y + hwpunit_to_px(height, self.dpi)
+                                });
                             }
                             // [Task #525] Picture Square wrap 의 호스트 paragraph 텍스트는
                             // 정상 PageItem::FullParagraph 경로 (layout_composed_paragraph 의

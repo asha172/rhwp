@@ -20,6 +20,50 @@ pub(crate) fn is_para_topbottom_float(common: &CommonObjAttr) -> bool {
         && matches!(common.vert_rel_to, VertRelTo::Para)
 }
 
+/// A saved, full-band floating picture with a single, empty host line.
+/// Based on upstream #9069's restricted paragraph-relative picture deferral.
+pub(crate) fn saved_square_picture_band(
+    para: &Paragraph,
+    column_width_hu: i32,
+) -> Option<(i32, i32)> {
+    use crate::model::control::Control;
+    use crate::model::paragraph::LineSeg;
+
+    let [Control::Picture(picture)] = para.controls.as_slice() else {
+        return None;
+    };
+    let [line] = para.line_segs.as_slice() else {
+        return None;
+    };
+    let common = &picture.common;
+    let (width, height) = super::layout::picture_flow_frame_size_hu(picture);
+    if !para.text.trim().is_empty()
+        || line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || line.vertical_pos <= 0
+        || line.line_height <= 0
+        || line.column_start <= 0
+        || line.segment_width != width
+        || line.column_start.checked_add(width)? != column_width_hu
+        || height <= 0
+        || common.treat_as_char
+        || !common.flow_with_text
+        || common.allow_overlap
+        || common.text_wrap != TextWrap::Square
+        || common.vert_rel_to != VertRelTo::Para
+        || common.vert_align != VertAlign::Top
+        || common.horz_rel_to != HorzRelTo::Para
+        || common.horz_align != HorzAlign::Left
+        || common.vertical_offset != 0
+        || common.horizontal_offset != 0
+        || common.margin.top != 0
+        || common.margin.bottom != 0
+        || picture.caption.is_some()
+    {
+        return None;
+    }
+    Some((line.column_start, height))
+}
+
 /// Word body flow can lay out an ordinary leading table row by row before host text.
 pub(crate) fn word_flow_table(para: &Paragraph, table: &Table) -> bool {
     para.controls.len() == 1

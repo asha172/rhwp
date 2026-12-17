@@ -6910,8 +6910,11 @@ impl LayoutEngine {
             }
         }
 
-        let units =
-            Self::delay_empty_anchor_topandbottom_flow_units_before_hard_break(units, cell, table);
+        let units = if self.saved_picture_wrapper_page_starts(table, cell).is_some() {
+            units
+        } else {
+            Self::delay_empty_anchor_topandbottom_flow_units_before_hard_break(units, cell, table)
+        };
 
         let _ = (pad_top, pad_bottom); // [Task #1022] cell.height 필러 제거 — row_cut_content_height 가 셀별 max(cell.height, content+pad) 로 행 단계에서 정합.
         units
@@ -7383,6 +7386,139 @@ impl LayoutEngine {
             .then_some(extent)
     }
 
+    fn saved_picture_wrapper_page_starts(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+    ) -> Option<Vec<usize>> {
+        use crate::model::paragraph::LineSeg;
+
+        if table.row_count != 1
+            || table.col_count != 1
+            || table.page_break != TablePageBreak::RowBreak
+            || !is_para_topbottom_float(&table.common)
+            || !table.common.flow_with_text
+            || table.common.allow_overlap
+            || cell.text_direction != 0
+            || cell.vertical_align != VerticalAlign::Top
+        {
+            return None;
+        }
+        let [first, label, ..] = cell.paragraphs.as_slice() else {
+            return None;
+        };
+        let [first_line] = first.line_segs.as_slice() else {
+            return None;
+        };
+        let [label_line] = label.line_segs.as_slice() else {
+            return None;
+        };
+        let [Control::Shape(label_shape)] = label.controls.as_slice() else {
+            return None;
+        };
+        let near_top = |vpos| (1..=1200).contains(&vpos);
+        let (_, _, top, bottom) = self.resolve_cell_padding(cell, table);
+        let pads = crate::renderer::px_to_hwpunit(top + bottom, self.dpi);
+        let bottom_of_first = first_line.vertical_pos.checked_add(first_line.line_height)?;
+        if !near_top(first_line.vertical_pos)
+            || first_line.vertical_pos != label_line.vertical_pos
+            || first.text.trim().is_empty()
+            || !first.controls.is_empty()
+            || !label.text.trim().is_empty()
+            || label_shape.common().treat_as_char
+            || label_shape.common().text_wrap != TextWrap::InFrontOfText
+            || bottom_of_first.checked_add(pads)? != signed_hwpunit(table.common.height)
+        {
+            return None;
+        }
+
+        // The declared first box proves the equal nonzero restart before the
+        // overlay. Later pages restart at one consistent saved text position.
+        let mut starts = vec![0, 1];
+        let mut previous_end = 0;
+        let mut repeated_origin = None;
+        for (index, para) in cell.paragraphs.iter().enumerate() {
+            let first = para.line_segs.first()?;
+            if index > 1 && first.vertical_pos < previous_end {
+                let origin = *repeated_origin.get_or_insert(first.vertical_pos);
+                if !near_top(origin)
+                    || first.vertical_pos != origin
+                    || para.text.trim().is_empty()
+                    || !para.controls.is_empty()
+                {
+                    return None;
+                }
+                starts.push(index);
+            }
+            if index > 1 && !para.controls.is_empty() {
+                let [Control::Picture(pic)] = para.controls.as_slice() else {
+                    return None;
+                };
+                if !is_para_topbottom_float(&pic.common)
+                    || !pic.common.flow_with_text
+                    || pic.common.allow_overlap
+                {
+                    return None;
+                }
+            }
+            for (line_index, line) in para.line_segs.iter().enumerate() {
+                if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                    || line.line_height <= 0
+                    || line.vertical_pos < 0
+                    || (line_index > 0 && line.vertical_pos < previous_end)
+                {
+                    return None;
+                }
+                previous_end = line.vertical_pos.checked_add(line.line_height)?;
+            }
+        }
+        (starts.len() >= 4).then_some(starts)
+    }
+
+    fn saved_picture_wrapper_cut(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        units: &[CellUnit],
+        start: usize,
+    ) -> Option<(usize, f64)> {
+        let first = units.get(start)?.para_idx;
+        if start > 0 && units[start - 1].para_idx == first {
+            return None;
+        }
+        let starts = self.saved_picture_wrapper_page_starts(table, cell)?;
+        let run = starts.iter().position(|&start| start == first)?;
+        let end_para = starts.get(run + 1).copied().unwrap_or(cell.paragraphs.len());
+        let end = units.partition_point(|unit| unit.para_idx < end_para);
+        let tail = &cell.paragraphs[end_para - 1];
+        let line = tail.line_segs.last()?;
+        let mut bottom = line.vertical_pos.checked_add(line.line_height)?;
+        if let [Control::Picture(pic)] = tail.controls.as_slice() {
+            let offset = signed_hwpunit(pic.common.vertical_offset).max(0);
+            let frame_bottom = tail.line_segs[0].vertical_pos
+                .checked_add(offset)?
+                .checked_add(signed_hwpunit(pic.common.height))?;
+            bottom = bottom.max(frame_bottom);
+        }
+        (end > start).then_some((end, hwpunit_to_px(bottom, self.dpi)))
+    }
+
+    pub(super) fn is_saved_picture_wrapper_continuation(
+        &self,
+        table: &crate::model::table::Table,
+        cell: &crate::model::table::Cell,
+        styles: &ResolvedStyleSet,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if start == 0 {
+            return false;
+        }
+        let units = self.cell_units(cell, table, styles);
+        self.saved_picture_wrapper_cut(table, cell, &units, start)
+            .is_some_and(|(saved_end, _)| saved_end == end.min(units.len()))
+    }
+
     fn saved_height_before_nested_page_start(
         &self,
         cell: &crate::model::table::Cell,
@@ -7570,6 +7706,22 @@ impl LayoutEngine {
             .filter(|c| c.row as usize == row && c.row_span == 1)
             .collect();
         row_cells.sort_by_key(|c| c.col);
+        if let [cell] = row_cells.as_slice() {
+            let units = self.cell_units(cell, table, styles);
+            let start = start_cut.first().copied().unwrap_or(0);
+            if let Some((end, height)) = self.saved_picture_wrapper_cut(table, cell, &units, start)
+                .filter(|&(_, height)| height <= avail_height && avail_height < f64::MAX)
+            {
+                return RowCutResult {
+                    end_cut: vec![end],
+                    hit_hard_break: end < units.len(),
+                    fully_consumed: end == units.len(),
+                    consumed_height: height,
+                    split_inside_nested: false,
+                };
+            }
+        }
+
 
         let mut end_cut: RowCut = Vec::with_capacity(row_cells.len());
         let mut cell_units_all: Vec<Vec<CellUnit>> = Vec::with_capacity(row_cells.len());
@@ -9270,6 +9422,13 @@ impl LayoutEngine {
                 + mixed_nested_extra;
             if eu < units.len() && eu > su {
                 content -= units[eu - 1].trailing_ls;
+            }
+            if !is_whole_row {
+                if let Some((end, height)) = self.saved_picture_wrapper_cut(table, cell, &units, su) {
+                    if end == eu {
+                        content = height;
+                    }
+                }
             }
             if let Some(saved_height) =
                 self.saved_height_before_nested_page_start(cell, &units, su, eu)

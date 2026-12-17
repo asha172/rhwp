@@ -1762,6 +1762,53 @@ pub(super) fn saved_topbottom_picture_page_start(
     None
 }
 
+/// A saved inline picture restarts at its paragraph's before spacing. Both the
+/// overflow on the old page and the exact successor origin identify the restart.
+fn saved_inline_picture_page_restart(
+    previous: &Paragraph,
+    paragraph: &Paragraph,
+    following: &Paragraph,
+    before: i32,
+    after: i32,
+    body_height: i32,
+) -> bool {
+    let [Control::Picture(picture)] = paragraph.controls.as_slice() else {
+        return false;
+    };
+    let [line] = paragraph.line_segs.as_slice() else {
+        return false;
+    };
+    let (Some(previous), Some(following_line)) =
+        (previous.line_segs.last(), following.line_segs.first())
+    else {
+        return false;
+    };
+    if !picture.common.treat_as_char
+        || picture.caption.is_none()
+        || para_has_non_whitespace_text(paragraph)
+        || !following.controls.is_empty()
+        || !para_has_visible_text(following)
+        || before <= 0
+        || after < 0
+        || line.vertical_pos != before
+        || [previous, line, following_line].iter().any(|line| {
+            is_synthetic_line_seg(line) || line.line_height <= 0 || line.line_spacing < 0
+        })
+    {
+        return false;
+    }
+    let old_end = i64::from(previous.vertical_pos)
+        + i64::from(previous.line_height)
+        + i64::from(previous.line_spacing);
+    let picture_end = i64::from(before) + i64::from(line.line_height);
+    let saved_successor = picture_end + i64::from(line.line_spacing) + i64::from(after);
+    old_end > picture_end
+        && old_end <= i64::from(body_height)
+        && picture_end <= i64::from(body_height)
+        && old_end + picture_end > i64::from(body_height)
+        && i64::from(following_line.vertical_pos) == saved_successor
+}
+
 fn paragraph_saved_vpos_reset_starts_new_page_after(
     current_para: &Paragraph,
     next_para: &Paragraph,
@@ -3317,6 +3364,7 @@ impl TypesetEngine {
             .map(|(i, _)| i);
 
         let mut carried_picture: Option<(usize, usize, f64)> = None;
+        let mut deferred_square_pictures = Vec::new();
         for (para_idx, para) in paragraphs.iter().enumerate() {
             if word_table_body {
                 st.ensure_page();
@@ -3699,6 +3747,24 @@ impl TypesetEngine {
                         && para.controls.is_empty()
                         && para_has_visible_text(para)
                         && next_heading_after_top_content_reset;
+                    let inline_picture_restart = st.col_count == 1
+                        && cv < pv
+                        && paragraphs.get(para_idx + 1).is_some_and(|following| {
+                            let own_after = para_style.map_or(0.0, |style| style.spacing_after);
+                            let next_before = styles
+                                .para_styles
+                                .get(following.para_shape_id as usize)
+                                .map_or(0.0, |style| style.spacing_before);
+                            let before = para_style.map_or(0.0, |style| style.spacing_before);
+                            saved_inline_picture_page_restart(
+                                prev_para,
+                                para,
+                                following,
+                                crate::renderer::px_to_hwpunit(before, self.dpi),
+                                crate::renderer::px_to_hwpunit(own_after + next_before, self.dpi),
+                                crate::renderer::px_to_hwpunit(st.available_height(), self.dpi),
+                            )
+                        });
                     let trigger = if st.col_count > 1 {
                         if is_distribute {
                             cv < prev_vpos_end && prev_vpos_end > 0
@@ -3712,6 +3778,7 @@ impl TypesetEngine {
                             && !para_is_page_bottom_fixed_table_anchor(para))
                             || near_page_top_reset
                             || native_near_top_reset
+                            || inline_picture_restart
                     };
                     // 마지막 표 조각이 새 쪽을 이미 열었고 후속 본문이 같은 쪽에
                     // 들어가는 저장 배치라면 빈 앵커의 리셋으로 한 쪽 더 넘기지 않는다.
@@ -3802,7 +3869,7 @@ impl TypesetEngine {
                             st.wrap_around_sw = -1;
                             st.wrap_around_any_seg = false;
                         }
-                        if st.wrap_around_cs < 0 {
+                        if st.wrap_around_cs < 0 || inline_picture_restart {
                             st.advance_column_or_new_page();
                         }
                     }
@@ -4559,6 +4626,23 @@ impl TypesetEngine {
                                     st.current_items.push(item);
                                 }
                             }
+                            // Keep the old host and move only a physically overflowing
+                            // picture, matching the upstream restricted-object rule.
+                            if ctrl_idx == 0 && st.col_count == 1 && st.current_zone_y_offset == 0.0 {
+                                let column_width = st.layout.column_width_hu();
+                                if let Some((_, height)) =
+                                    super::float_placement::saved_square_picture_band(para, column_width)
+                                {
+                                    let host_top = hwpunit_to_px(para.line_segs[0].vertical_pos, self.dpi);
+                                    let frame_height = hwpunit_to_px(height, self.dpi);
+                                    let available = st.available_height();
+                                    if host_top < available && host_top + frame_height > available + 0.5 {
+                                        deferred_square_pictures.push((
+                                            st.pages.len().saturating_sub(1), para_idx, height,
+                                        ));
+                                    }
+                                }
+                            }
                             // [Task #1052] 글상자 내 각주 수집 (engine.rs:1376-1398 동등)
                             // footnote-tbox-01.hwpx 의 글상자 안 각주 본문이 페이지 하단 영역
                             // 에 누락되는 결함 정정. engine.rs (legacy) 는 이미 처리하나
@@ -4834,6 +4918,42 @@ impl TypesetEngine {
                 {
                     col.wrap_around_paras.push(wrap_para);
                 }
+            }
+        }
+
+        // The next page's first saved body line starts at the image's bottom.
+        // Move the original item once, if the picture and body fit together.
+        for (source_page, paragraph, frame_height_hu) in deferred_square_pictures {
+            let Some([source, next]) = st.pages.get_mut(source_page..source_page + 2) else {
+                continue;
+            };
+            let [source_column] = source.column_contents.as_mut_slice() else {
+                continue;
+            };
+            let [next_column] = next.column_contents.as_mut_slice() else {
+                continue;
+            };
+            let Some(PageItem::FullParagraph { para_index }) = next_column.items.first() else {
+                continue;
+            };
+            let height = hwpunit_to_px(frame_height_hu, self.dpi);
+            if *para_index <= paragraph + 1
+                || next_column.zone_y_offset != 0.0
+                || next_column.start_height != 0.0
+                || next_column.used_height + height > next.layout.body_area.height
+                || next_column.endnote_flow
+                || !next.footnotes.is_empty()
+                || !paragraphs[*para_index].line_segs.first().is_some_and(|line| {
+                    line.vertical_pos == frame_height_hu && !is_synthetic_line_seg(line)
+                })
+            {
+                continue;
+            }
+            if let Some(index) = source_column.items.iter().position(|item| {
+                matches!(item, PageItem::Shape { para_index, control_index: 0 } if *para_index == paragraph)
+            }) {
+                next_column.items.insert(0, source_column.items.remove(index));
+                next_column.used_height += height;
             }
         }
 

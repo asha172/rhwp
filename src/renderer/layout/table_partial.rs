@@ -743,6 +743,38 @@ impl LayoutEngine {
                         && cell.paragraphs.get(start).and_then(|para| para.line_segs.first())
                             .is_some_and(|seg| seg.vertical_pos == 0)
                 });
+            let saved_picture_wrapper_continuation = cut_units.is_some_and(|(start, end)| {
+                self.is_saved_picture_wrapper_continuation(table, cell, styles, start, end)
+            });
+            let picture_run_uses_saved_line_origin = cut_units.is_some_and(|(start, _)| start > 0)
+                && table.row_count == 1
+                && table.col_count == 1
+                && super::is_para_topbottom_float(&table.common)
+                && effective_align == VerticalAlign::Top
+                && (saved_picture_wrapper_continuation || line_ranges.as_ref().and_then(|ranges| {
+                    let first = ranges.iter().position(|(start, end)| start < end)?;
+                    let (start, _) = ranges[first];
+                    let origin = cell.paragraphs[first].line_segs.get(start)?.vertical_pos;
+                    let initial = cell.paragraphs.first()?.line_segs.first()?.vertical_pos;
+                    (origin == initial && (1..=1200).contains(&origin)).then_some(origin)
+                }).is_some_and(|origin| {
+                    // These runs have a repeated positive origin across the
+                    // nested tables, rather than a single local line reset.
+                    cell.paragraphs.iter().any(|para| {
+                        para.controls.iter().any(|ctrl| matches!(ctrl, Control::Table(_)))
+                    }) && cell.paragraphs.windows(2).filter(|pair| {
+                        match (pair[0].line_segs.last(), pair[1].line_segs.first()) {
+                            (Some(prev), Some(next)) => {
+                                prev.vertical_pos > origin
+                                    && next.vertical_pos == origin
+                                    && (prev.tag | next.tag) & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                            }
+                            _ => false,
+                        }
+                    }).take(2).count() == 2
+                }));
+            let stored_picture_origin_y =
+                text_y_start + hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi);
             for (cp_idx, (composed, para)) in composed_paras
                 .iter()
                 .zip(cell.paragraphs.iter())
@@ -776,6 +808,15 @@ impl LayoutEngine {
                     && !visible_non_inline_controls
                 {
                     continue;
+                }
+
+                if saved_picture_wrapper_continuation {
+                    if let Some(seg) = para.line_segs.get(start_line) {
+                        let spacing_before = styles.para_styles.get(para.para_shape_id as usize)
+                            .map_or(0.0, |style| style.spacing_before);
+                        para_y = stored_picture_origin_y + hwpunit_to_px(seg.vertical_pos, self.dpi)
+                            - if start_line == 0 { spacing_before } else { 0.0 };
+                    }
                 }
 
                 if preserve_linear_single_cell_vpos {
@@ -1217,9 +1258,49 @@ impl LayoutEngine {
                                     } else {
                                         pic_y
                                     };
+                                    let stored_picture_y = if picture_run_uses_saved_line_origin
+                                        && visible_non_inline_controls
+                                        && top_and_bottom_para
+                                        && pic.common.flow_with_text
+                                        && !pic.common.allow_overlap
+                                        && ctrl_idx == 0
+                                        && para.controls.len() == 1
+                                    {
+                                        let first = para.line_segs.first();
+                                        let next = cell.paragraphs.get(cp_idx + 1)
+                                            .and_then(|para| para.line_segs.first());
+                                        match (first, next) {
+                                            (Some(first), Some(next))
+                                                if (first.tag | next.tag)
+                                                    & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 =>
+                                            {
+                                                let spacing_before = styles.para_styles
+                                                    .get(para.para_shape_id as usize)
+                                                    .map_or(0, |style| crate::renderer::px_to_hwpunit(
+                                                        style.spacing_before, self.dpi,
+                                                    ));
+                                                let y = i64::from(next.vertical_pos)
+                                                    - i64::from(pic.common.height);
+                                                let anchor = i64::from(first.vertical_pos)
+                                                    + i64::from(pic.common.vertical_offset as i32)
+                                                    - i64::from(spacing_before);
+                                                (y >= 0 && y == anchor
+                                                    && next.vertical_pos > first.vertical_pos)
+                                                    .then_some(stored_picture_origin_y
+                                                        + hwpunit_to_px(y as i32, self.dpi))
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     let pic_area = LayoutRect {
-                                        x: pic_x,
-                                        y: pic_y,
+                                        x: if stored_picture_y.is_some() {
+                                            pic_x + hwpunit_to_px(i32::from(table.outer_margin_left), self.dpi)
+                                        } else {
+                                            pic_x
+                                        },
+                                        y: stored_picture_y.unwrap_or(pic_y),
                                         width: pic_w,
                                         height: pic_h,
                                     };
@@ -1270,9 +1351,14 @@ impl LayoutEngine {
                                 has_preceding_text = true;
                             }
                             Control::Shape(shape) => {
+                                let stored_overlay = saved_picture_wrapper_continuation
+                                    && start_line < end_line
+                                    && shape.common().text_wrap
+                                        == crate::model::shape::TextWrap::InFrontOfText;
                                 if !shape.common().treat_as_char
                                     && cut_units.is_some()
                                     && !visible_non_inline_controls
+                                    && !stored_overlay
                                 {
                                     continue;
                                 }

@@ -801,6 +801,30 @@ fn text_line_is_picture_lead_in(
         .unwrap_or(false)
 }
 
+fn saved_whitespace_picture_lead_in_height(para: &Paragraph) -> Option<i32> {
+    let [Control::Picture(picture)] = para.controls.as_slice() else {
+        return None;
+    };
+    let [lead, picture_line] = para.line_segs.as_slice() else {
+        return None;
+    };
+    // An empty lead-in can repeat the picture line's box height. Its stored
+    // text height and the next line's position still give its own advance.
+    (picture.common.treat_as_char
+        && picture.caption.is_some()
+        && !para.text.is_empty()
+        && para.text.trim().is_empty()
+        && lead.text_start == 0
+        && picture_line.text_start as usize == para.text.encode_utf16().count()
+        && lead.line_height == picture_line.line_height
+        && picture_line.text_height == picture_line.line_height
+        && lead.text_height > 0
+        && lead.text_height < lead.line_height / 2
+        && i64::from(picture_line.vertical_pos) - i64::from(lead.vertical_pos)
+            == i64::from(lead.text_height) + i64::from(lead.line_spacing))
+    .then_some(lead.text_height)
+}
+
 fn has_treat_as_char_picture_or_shape(para: Option<&Paragraph>) -> bool {
     para.map(|para| {
         para.controls.iter().any(|ctrl| {
@@ -2902,7 +2926,7 @@ impl LayoutEngine {
                             .all(|w| w[1].vertical_pos >= w[0].vertical_pos)
                     {
                         if start_line == 0 {
-                            if let [line] = range {
+                            if let Some(line) = range.first() {
                                 let stored_y = col_area.y
                                     + hwpunit_to_px(line.vertical_pos, self.dpi);
                                 // When the stored host already matches absolute
@@ -3128,7 +3152,20 @@ impl LayoutEngine {
                         })
                     })
                     .unwrap_or(false);
-            let (line_height, baseline) = if text_before_picture_line {
+            let saved_lead_in_height = if cell_ctx.is_none() && line_idx == 0 {
+                para.and_then(saved_whitespace_picture_lead_in_height)
+            } else {
+                None
+            };
+            let (line_height, baseline) = if let Some(height) = saved_lead_in_height {
+                (
+                    hwpunit_to_px(height, self.dpi),
+                    ensure_min_baseline(
+                        hwpunit_to_px(comp_line.baseline_distance, self.dpi),
+                        max_fs,
+                    ),
+                )
+            } else if text_before_picture_line {
                 let font_lh = max_fs.max(1.0);
                 let font_bl = max_fs * 0.85;
                 (font_lh, ensure_min_baseline(font_bl, max_fs))
@@ -3507,6 +3544,22 @@ impl LayoutEngine {
             let missing_tac_width = (total_tac_width_in_line - included_tac_width_in_est).max(0.0);
             if missing_tac_width > 0.0 && total_text_width < total_tac_width_in_line {
                 total_text_width += missing_tac_width;
+            }
+            // A page-top, captioned inline picture can be followed by
+            // alignment padding. The saved picture frame is centered on its own.
+            if align_standalone_picture
+                && is_column_top
+                && tac_offsets_px[0].0 == comp_line.char_start
+                && para.is_some_and(|p| {
+                    p.text.chars().all(|ch| ch == ' ')
+                        && matches!(&p.controls[tac_offsets_px[0].2], Control::Picture(pic) if pic.caption.is_some())
+                        && p.line_segs.first().is_some_and(|line| {
+                            line.vertical_pos > 0
+                                && line.vertical_pos == px_to_hwpunit(spacing_before, self.dpi)
+                        })
+                })
+            {
+                total_text_width = total_tac_width_in_line;
             }
             let is_last_line_of_para = line_idx == end - 1 && end == composed.lines.len();
 
