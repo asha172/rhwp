@@ -2269,3 +2269,177 @@ fn page_bg_image_only_on_section_first_page() {
     assert!(!image_rest, "구역 첫 쪽이 아니면 배경 이미지가 없어야 한다");
     assert!(color_rest, "이미지가 억제돼도 색 채우기는 유지되어야 한다");
 }
+
+/// 줄 기록이 없는 표가 병합 칸이 걸친 행 안에서 쪽이 나뉠 때, 쪽 채우기와 그리기가 같은 높이를 쓴다.
+///
+/// 한글이 저장한 33670 성능 표가 본보기다: 나뉜 행은 칸 안쪽 여백을 뺀 자리에 들어가는 첫 줄만
+/// 앞쪽에 두고, 다음 쪽 조각의 높이는 남은 줄 + 온전한 두 행의 적힌 높이다. 표 앞 글은 표 위에 둔다.
+#[test]
+fn unsaved_table_split_inside_merged_rows_stacks_the_remaining_rows() {
+    use crate::model::shape::{CommonObjAttr, TextWrap, VertRelTo};
+    use crate::model::table::{Cell, Table, TablePageBreak, VerticalAlign};
+    use crate::renderer::height_measurer::HeightMeasurer;
+    use crate::renderer::style_resolver::{ResolvedCharStyle, ResolvedParaStyle};
+    use crate::renderer::typeset::TypesetEngine;
+
+    const FULL_ROW: u32 = 5_183; // 세 줄(23.5 + 23.5 + 14.7)보다 조금 큰, 적힌 행 높이
+    let line = |text: &str| Paragraph {
+        text: text.into(),
+        char_count: text.chars().count() as u32 + 1,
+        char_offsets: (0..text.chars().count() as u32).collect(),
+        char_shapes: vec![CharShapeRef::default()],
+        ..Default::default()
+    };
+    let cell = |row: u16, col: u16, row_span: u16, height: u32, lines: Vec<Paragraph>| Cell {
+        row,
+        col,
+        row_span,
+        col_span: 1,
+        width: 15_000,
+        height,
+        vertical_align: VerticalAlign::Center,
+        paragraphs: lines,
+        ..Default::default()
+    };
+    let mut cells = Vec::new();
+    for row in 0..8 {
+        cells.push(cell(row, 0, 1, 5_345, vec![line("앞")]));
+        cells.push(cell(row, 1, 1, 5_345, vec![line("행")]));
+    }
+    cells.push(cell(8, 0, 3, 3 * FULL_ROW, vec![line("묶음")]));
+    for (row, name) in [(8, "가"), (9, "나"), (10, "다")] {
+        let lines = ["첫", "둘", "셋"]
+            .map(|t| line(&format!("{name}{t}")))
+            .to_vec();
+        cells.push(cell(row, 1, 1, FULL_ROW, lines));
+    }
+    let mut table = Table {
+        row_count: 11,
+        col_count: 2,
+        page_break: TablePageBreak::RowBreak,
+        padding: crate::model::Padding {
+            left: 141,
+            right: 141,
+            top: 141,
+            bottom: 141,
+        },
+        common: CommonObjAttr {
+            width: 30_000,
+            height: 8 * 5_345 + 3 * FULL_ROW,
+            vertical_offset: 2_074,
+            text_wrap: TextWrap::TopAndBottom,
+            vert_rel_to: VertRelTo::Para,
+            ..Default::default()
+        },
+        cells,
+        ..Default::default()
+    };
+    table.rebuild_grid();
+    let mut host = line("표제목");
+    host.char_offsets = vec![8, 9, 10];
+    host.char_count = 12;
+    host.controls = vec![Control::Table(Box::new(table))];
+    let filler = Paragraph {
+        line_segs: vec![LineSeg {
+            line_height: 17_850,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let paras = [filler, host, line("뒤따르는글")];
+    let composed: Vec<_> = paras.iter().map(compose_paragraph).collect();
+    let styles = ResolvedStyleSet {
+        char_styles: vec![ResolvedCharStyle {
+            font_size: 1_100.0 / 75.0,
+            ..Default::default()
+        }],
+        para_styles: vec![ResolvedParaStyle {
+            line_spacing: 160.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let measured = HeightMeasurer::new(crate::renderer::DEFAULT_DPI)
+        .measure_section(&paras, &composed, &styles, None);
+    let result = TypesetEngine::with_default_dpi().typeset_section(
+        &paras,
+        &composed,
+        &styles,
+        &a4_page_def(),
+        &ColumnDef::default(),
+        0,
+        &measured.tables,
+        false,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(result.pages.len(), 2);
+
+    let engine = LayoutEngine::with_default_dpi();
+    let texts = |page: usize| {
+        let tree = engine.build_render_tree(
+            &result.pages[page],
+            &paras,
+            &paras,
+            &paras,
+            &composed,
+            &styles,
+            &FootnoteShape::default(),
+            &[],
+            None,
+            &measured.tables,
+            None,
+            0,
+            &[],
+        );
+        fn walk(
+            n: &RenderNode,
+            cell: Option<BoundingBox>,
+            out: &mut Vec<(String, f64, f64, bool)>,
+        ) {
+            let cell = if matches!(n.node_type, RenderNodeType::TableCell(_)) {
+                Some(n.bbox)
+            } else {
+                cell
+            };
+            if let RenderNodeType::TextRun(run) = &n.node_type {
+                let (top, bottom) = (n.bbox.y, n.bbox.y + n.bbox.height);
+                let inside =
+                    cell.is_none_or(|c| top >= c.y - 0.5 && bottom <= c.y + c.height + 0.5);
+                out.push((run.text.trim().to_string(), top, bottom, inside));
+            }
+            n.children.iter().for_each(|c| walk(c, cell, out));
+        }
+        let mut out = Vec::new();
+        walk(&tree.root, None, &mut out);
+        out
+    };
+    let (first, second) = (texts(0), texts(1));
+    let find = |page: &[(String, f64, f64, bool)], t: &str| page.iter().find(|x| x.0 == t).cloned();
+
+    // 나뉜 행: 남은 자리에서 칸 여백을 빼면 첫 줄만 들어간다.
+    assert!(find(&first, "가첫").is_some() && find(&first, "가둘").is_none());
+    assert!(find(&second, "가둘").is_some() && find(&second, "가셋").is_some());
+    // 표 앞 글은 첫 조각 위에 있고, 마지막 조각 뒤에 다시 나오지 않는다.
+    let title = find(&first, "표제목").expect("표 앞 글이 첫 쪽에 있어야 한다");
+    assert!(title.2 <= find(&first, "앞").unwrap().1);
+    assert!(find(&second, "표제목").is_none());
+    // 글이 칸 밖(=잘려서 안 보이는 자리)에 놓이지 않는다.
+    for t in first.iter().chain(&second) {
+        assert!(t.3, "칸 밖에 놓인 글: {t:?}");
+    }
+    // 다음 쪽 조각 = 남은 두 줄(23.5 + 14.7 + 여백 3.8) + 적힌 높이 두 행. 쪽 채우기도 같은 값을 센다.
+    let after = find(&second, "뒤따르는글").unwrap();
+    let body_top = result.pages[1].layout.body_area.y;
+    let expected = 41.9 + 2.0 * FULL_ROW as f64 / 75.0;
+    assert!(
+        (after.1 - body_top - expected).abs() < 1.0,
+        "{} vs {expected}",
+        after.1 - body_top
+    );
+    let used = result.pages[1].column_contents[0].used_height;
+    assert!(
+        (used - (after.2 - body_top)).abs() < 10.0,
+        "{used} vs {}",
+        after.2 - body_top
+    );
+}

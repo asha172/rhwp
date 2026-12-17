@@ -14782,6 +14782,7 @@ impl TypesetEngine {
             mut split_end_limit,
             mut retained_saved_small_row_cut,
         } = scan;
+        let unsaved_lines = crate::renderer::height_measurer::table_has_no_stored_lines(table);
         let mut r = cursor_row;
         while r < row_count {
             let cs_before = if r > cursor_row { cs } else { 0.0 };
@@ -14926,14 +14927,22 @@ impl TypesetEngine {
                             ))
                         }
                     } else {
-                        layout_engine.row_block_content_height(
+                        let tallest = layout_engine.row_block_content_height(
                             table,
                             b_start,
                             b_end,
                             blk_start_cut,
                             &[],
                             styles,
-                        ) + cs * block_size.saturating_sub(1) as f64
+                        ) + cs * block_size.saturating_sub(1) as f64;
+                        if unsaved_lines && !blk_start_cut.is_empty() {
+                            // 이어지는 조각은 남은 행이 세로로 쌓인 높이다. 가장 긴 칸 하나로
+                            // 재면 뒤따르는 내용이 쪽 아래로 밀려 안 보인다 (33670 성능 표:
+                            // 한글 41.9+69.1+69.1, 가장 긴 칸 65.4).
+                            tallest.max(block_fragment_height(b_end, blk_start_cut, &[]))
+                        } else {
+                            tallest
+                        }
                     };
                 if consumed + cs_before + block_h <= avail_for_rows {
                     consumed += cs_before + block_h;
@@ -15046,12 +15055,29 @@ impl TypesetEngine {
                         offsets.push(top);
                         top += cut_row_h[br] + if br + 1 < b_end { cs } else { 0.0 };
                     }
+                    // 한글은 나누는 행에도 칸 안쪽 여백을 남기고 줄을 채우며, 한 줄만
+                    // 들어가도 나눈다 (33670 성능 표 9행: 남은 38.3 에 23.5+14.7 은 안 들어감).
+                    let (band_budget, band_min) = if unsaved_lines {
+                        let padding = table
+                            .cells
+                            .iter()
+                            .filter(|c| c.row as usize == b_start)
+                            .map(|c| {
+                                let (_, _, top, bottom) =
+                                    layout_engine.resolve_cell_padding(c, table);
+                                top + bottom
+                            })
+                            .fold(0.0f64, f64::max);
+                        ((budget - padding).max(0.0), 0.5)
+                    } else {
+                        (budget, MIN_TOP_KEEP_PX)
+                    };
                     let res2 = layout_engine.advance_row_block_cut_with_row_offsets(
                         table,
                         b_start,
                         b_end,
                         blk_start_cut,
-                        budget,
+                        band_budget,
                         &offsets,
                         styles,
                     );
@@ -15067,7 +15093,7 @@ impl TypesetEngine {
                             res2.end_cut
                         );
                     }
-                    if !res2.fully_consumed && res2.consumed_height >= MIN_TOP_KEEP_PX {
+                    if !res2.fully_consumed && res2.consumed_height >= band_min {
                         band_fill = Some((res2, offsets));
                     }
                 }

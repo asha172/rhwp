@@ -501,6 +501,14 @@ pub fn stored_lineseg_declares_table_split(
     host_vpos > 0 && next_vpos > 0 && next_vpos < host_vpos && next_vpos < declared_h
 }
 
+/// 칸 안 문단 어디에도 저장된 줄 기록이 없는 표인가 (한글이 배치를 적어 두지 않은 파일).
+pub fn table_has_no_stored_lines(table: &Table) -> bool {
+    table
+        .cells
+        .iter()
+        .all(|c| c.paragraphs.iter().all(|p| p.line_segs.is_empty()))
+}
+
 /// 표 전체 높이 칸이 **쪽에서 나뉜 첫 조각의 높이**인가.
 ///
 /// 한글은 쪽에서 나뉜 표를 저장할 때 표 높이 칸에 첫 조각 높이를 적는다. 그러면 칸마다 적힌

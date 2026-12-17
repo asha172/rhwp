@@ -521,6 +521,23 @@ impl LayoutEngine {
                 {
                     let para_style = styles.para_styles.get(para.para_shape_id as usize);
                     let is_last_para = pi + 1 == split_para_count;
+                    // 줄 기록이 없는 문단은 줄마다 임시 높이(400)만 들고 있다. 그대로 더하면
+                    // 내용이 실제보다 낮게 재어져 가운데·아래 정렬이 글을 칸 밖으로 민다.
+                    if para.line_segs.is_empty() && start == 0 && end > 0 && end == comp.lines.len()
+                    {
+                        total += self.calc_para_lines_height(
+                            &comp.lines,
+                            para,
+                            false,
+                            false,
+                            pi,
+                            split_para_count,
+                            para_style,
+                            styles,
+                        ) + self
+                            .paragraph_cell_non_inline_controls_flow_height(&para.controls);
+                        continue;
+                    }
                     // spacing_before: 셀 첫 문단(pi==0) 제외
                     if start == 0 && end > 0 && pi > 0 {
                         let spacing_before = para_style.map(|s| s.spacing_before).unwrap_or(0.0);
@@ -1960,6 +1977,7 @@ impl LayoutEngine {
                         table,
                     )
             });
+            let unsaved_lines = crate::renderer::height_measurer::table_has_no_stored_lines(table);
             for r in rows_to_set {
                 if r >= row_count {
                     continue;
@@ -2065,7 +2083,7 @@ impl LayoutEngine {
                     }
                     let h = if !has_visible_range {
                         0.0
-                    } else if has_row_cut || in_start || in_end {
+                    } else if has_row_cut || ((in_start || in_end) && !unsaved_lines) {
                         self.row_cut_content_height(table, r, &per_start, &per_end, styles)
                     } else {
                         self.row_cut_content_height(table, r, &[], &[], styles)

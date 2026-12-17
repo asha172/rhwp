@@ -132,8 +132,14 @@ fn issue_2279_rowbreak_float_splits_without_host_line_segs() {
         page_contains(&core, 9, "주민대표단의 법적"),
         "p10에 규제대안1 내용 부재 — RowBreak float 분할 회귀"
     );
+    // [줄 기록 없는 표 2026-12-17] 한글 2024 PDF(pdf/issue1921)는 규제대안2 묶음도 p10 에서 시작해
+    // 마지막 행을 한 줄만 남기고 나눈다. 종전 기대값(묶음 전체가 p11)은 한글과 달랐다.
     assert!(
-        page_contains(&core, 10, "준 준용"),
-        "p11에 잔여 행(규제대안2: 기존 기준 준용) 부재 — 분할 구조 변화"
+        page_contains(&core, 9, "준 준용") && page_contains(&core, 9, "지출내역공개"),
+        "p10에 규제대안2 머리와 마지막 행 첫 줄 부재 — 병합 행 안 분할 회귀"
+    );
+    assert!(
+        page_contains(&core, 10, "단원선출") && !page_contains(&core, 10, "준 준용"),
+        "p11은 마지막 행의 남은 줄로 시작해야 한다 — 분할 구조 변화"
     );
 }

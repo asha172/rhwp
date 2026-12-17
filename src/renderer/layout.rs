@@ -636,6 +636,30 @@ fn para_has_non_whitespace_text(para: &Paragraph) -> bool {
         .any(|c| c > '\u{001F}' && c != '\u{FFFC}' && !c.is_whitespace())
 }
 
+/// 앵커 문단의 한 줄 글이 표 위 빈자리(표의 세로 위치)에 다 들어가는가.
+///
+/// 한글은 이 글을 표 위에 둔다. 표가 쪽에서 나뉘어도 마지막 조각 뒤로 미루지 않는다
+/// (33670 `(1) 성능`: 줄 높이 1200, 표 세로 위치 2074).
+fn host_line_fits_above_table(
+    para: &Paragraph,
+    composed: Option<&ComposedParagraph>,
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> bool {
+    let Some([line]) = composed.map(|c| c.lines.as_slice()) else {
+        return false;
+    };
+    let font = line
+        .runs
+        .iter()
+        .filter_map(|r| styles.char_styles.get(r.char_style_id as usize))
+        .map(|cs| cs.font_size)
+        .fold(0.0f64, f64::max);
+    let line_h = hwpunit_to_px(line.line_height, dpi).max(font);
+    font > 0.0 && line_h <= hwpunit_to_px(table.common.vertical_offset as i32, dpi)
+}
+
 fn para_line_spacing_px(para: &Paragraph, dpi: f64) -> f64 {
     para.line_segs
         .last()
@@ -7492,7 +7516,14 @@ impl LayoutEngine {
                                 t.page_break,
                                 crate::model::table::TablePageBreak::RowBreak
                             )
-                            && para_has_non_whitespace_text(para) =>
+                            && para_has_non_whitespace_text(para)
+                            && !host_line_fits_above_table(
+                                para,
+                                composed.get(para_index),
+                                t,
+                                styles,
+                                self.dpi,
+                            ) =>
                     {
                         Some(t.row_count as usize)
                     }
