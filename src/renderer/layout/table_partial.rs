@@ -21,6 +21,25 @@ use crate::model::style::{Alignment, BorderLine};
 
 // 표 수평 정렬 보조 타입은 table_layout.rs에 통합됨
 
+/// Match an empty picture-only paragraph to one stored line per picture.
+fn stored_picture_lines(para: &Paragraph) -> Option<&[LineSeg]> {
+    let lines = &para.line_segs;
+    (lines.len() >= 2
+        && lines.len() == para.controls.len()
+        && para.text.trim().is_empty()
+        && lines[0].text_start == 0
+        && lines[0].vertical_pos >= 0
+        && lines.windows(2).all(|pair| {
+            pair[1].text_start.checked_sub(pair[0].text_start) == Some(8)
+                && pair[1].vertical_pos > pair[0].vertical_pos
+        })
+        && para.controls.iter().zip(lines).all(|(control, line)| {
+            matches!(control, Control::Picture(pic) if pic.common.treat_as_char
+                && pic.common.height as i32 == line.line_height && line.line_height > 0)
+        }))
+    .then_some(lines.as_slice())
+}
+
 /// [Task #1025] `row` 를 포함하는 rowspan 블록 범위 `[b_start, b_end)`.
 /// rs>1 셀이 겹치는 행을 전이적으로 확장한다(겹침 없으면 `[row, row+1)`).
 /// 페이지네이터 `mt.row_block_for` / `advance_row_block_cut` 와 동일한 블록 정의.
@@ -692,6 +711,14 @@ impl LayoutEngine {
             } else {
                 0
             };
+            let saved_fragment_start = line_ranges
+                .as_ref()
+                .and_then(|ranges| ranges.iter().position(|(start, end)| start < end))
+                .filter(|&start| {
+                    start > 0
+                        && cell.paragraphs.get(start).and_then(|para| para.line_segs.first())
+                            .is_some_and(|seg| seg.vertical_pos == 0)
+                });
             for (cp_idx, (composed, para)) in composed_paras
                 .iter()
                 .zip(cell.paragraphs.iter())
@@ -863,6 +890,8 @@ impl LayoutEngine {
                         _ => inner_area.x,
                     };
                     let mut rendered_top_and_bottom_non_inline = false;
+                    let picture_lines = stored_picture_lines(para)
+                        .filter(|lines| lines.len() == composed.lines.len());
 
                     for (ctrl_idx, ctrl) in para.controls.iter().enumerate() {
                         match ctrl {
@@ -877,19 +906,14 @@ impl LayoutEngine {
                                     let pic_w = hwpunit_to_px(pic.common.width as i32, self.dpi);
                                     // layout_composed_paragraph에서 텍스트 흐름 안에 렌더링됐는지 확인:
                                     // 이미지 위치가 실제 run 범위에 포함될 때만 스킵
-                                    let will_render_inline =
-                                        composed.tac_controls.iter().any(|&(abs_pos, _, ci)| {
-                                            ci == ctrl_idx
-                                                && composed.lines.iter().any(|line| {
-                                                    let line_chars: usize = line
-                                                        .runs
-                                                        .iter()
-                                                        .map(|r| r.text.chars().count())
-                                                        .sum();
-                                                    abs_pos >= line.char_start
-                                                        && abs_pos < line.char_start + line_chars
-                                                })
-                                        });
+                                    let will_render_inline = tree
+                                        .get_inline_shape_position(
+                                            section_index,
+                                            cp_idx,
+                                            ctrl_idx,
+                                            Some(&cell_context),
+                                        )
+                                        .is_some();
                                     if !will_render_inline {
                                         // 단독 이미지(텍스트 없는 문단): 직접 렌더링
                                         let pic_h =
@@ -901,9 +925,74 @@ impl LayoutEngine {
                                         } else {
                                             pic_h
                                         };
+                                        let (pic_x, pic_y) = if let Some(lines) = picture_lines {
+                                            if !(start_line..end_line).contains(&ctrl_idx) {
+                                                continue;
+                                            }
+                                            let line = &lines[ctrl_idx];
+                                            let (line_x, line_width) = cell_node
+                                                .children
+                                                .iter()
+                                                .rev()
+                                                .find_map(|node| {
+                                                    let RenderNodeType::TextLine(text_line) =
+                                                        &node.node_type
+                                                    else {
+                                                        return None;
+                                                    };
+                                                    (text_line.para_index == Some(cp_idx)
+                                                        && text_line.line_index == Some(ctrl_idx as u32))
+                                                    .then_some((node.bbox.x, node.bbox.width))
+                                                })
+                                                .unwrap_or((inner_area.x, inner_area.width));
+                                            let pic_x = match para_alignment {
+                                                Alignment::Center | Alignment::Distribute => {
+                                                    line_x + (line_width - clamped_w).max(0.0) / 2.0
+                                                }
+                                                Alignment::Right => {
+                                                    line_x + (line_width - clamped_w).max(0.0)
+                                                }
+                                                _ => inner_area.x
+                                                    + hwpunit_to_px(line.column_start, self.dpi),
+                                            };
+                                            // A continuation can start at saved vpos zero.
+                                            // Keep that page-relative origin through the picture lines.
+                                            let saved_y = saved_fragment_start
+                                                .filter(|&first| {
+                                                    start_line == 0
+                                                        && first < cp_idx
+                                                        && cell.paragraphs[first..=cp_idx].windows(2).all(|pair| {
+                                                            match (pair[0].line_segs.last(), pair[1].line_segs.first()) {
+                                                                (Some(prev), Some(next)) => prev.vertical_pos < next.vertical_pos,
+                                                                _ => false,
+                                                            }
+                                                        })
+                                                })
+                                                .and_then(|_| cell_node.children.iter().find(|child| {
+                                                    matches!(child.node_type, RenderNodeType::TextLine(_))
+                                                }))
+                                                .map(|first_line| {
+                                                    first_line.bbox.y + hwpunit_to_px(line.vertical_pos, self.dpi)
+                                                });
+                                            let anchor_y = if cut_units.is_none_or(|(start, _)| start == 0) {
+                                                para_y_before_compose.max(text_y_start + hwpunit_to_px(
+                                                    lines[start_line].vertical_pos - vpos_origin, self.dpi,
+                                                ))
+                                            } else {
+                                                para_y_before_compose
+                                            };
+                                            let pic_y = saved_y.unwrap_or_else(|| {
+                                                anchor_y + hwpunit_to_px(
+                                                    line.vertical_pos - lines[start_line].vertical_pos, self.dpi,
+                                                )
+                                            });
+                                            (pic_x, pic_y)
+                                        } else {
+                                            (inline_x, para_y_before_compose)
+                                        };
                                         let pic_area = LayoutRect {
-                                            x: inline_x,
-                                            y: para_y_before_compose,
+                                            x: pic_x,
+                                            y: pic_y,
                                             width: clamped_w,
                                             height: clamped_h,
                                         };

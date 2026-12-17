@@ -795,6 +795,7 @@ impl LayoutEngine {
                                     fill_mode: None,
                                     original_size: None,
                                     transform: extract_shape_transform(&pic.shape_attr),
+                                    bbox_before_rotation: false,
                                     crop: None,
                                     original_size_hu: None,
                                     effect: pic.image_attr.effect,

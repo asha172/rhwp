@@ -55,6 +55,144 @@ fn cell_para_line_anchor_y(
     }
 }
 
+/// Adjacent stored lines distinguish a picture's anchor from an empty line
+/// that the picture already pushed down.
+fn has_saved_cell_picture_flow_anchor(paragraphs: &[Paragraph], index: usize) -> bool {
+    let Some(previous_index) = index.checked_sub(1) else {
+        return false;
+    };
+    let Some([previous, paragraph, next]) = paragraphs.get(previous_index..=index + 1) else {
+        return false;
+    };
+    let [Control::Picture(picture)] = paragraph.controls.as_slice() else {
+        return false;
+    };
+    let common = &picture.common;
+    if common.treat_as_char
+        || common.text_wrap != TextWrap::TopAndBottom
+        || common.vert_rel_to != VertRelTo::Para
+        || !common.flow_with_text
+        || common.allow_overlap
+        || !paragraph.text.trim().is_empty()
+    {
+        return false;
+    }
+    let [line] = paragraph.line_segs.as_slice() else {
+        return false;
+    };
+    let (Some(previous_line), Some(next_line)) =
+        (previous.line_segs.last(), next.line_segs.first())
+    else {
+        return false;
+    };
+
+    let previous_end =
+        i64::from(previous_line.vertical_pos) + i64::from(previous_line.line_height.max(0));
+    let anchor = i64::from(line.vertical_pos);
+    let height = i64::from(common.height);
+    let offset = i64::from(signed_hwpunit(common.vertical_offset));
+    let line_advance = i64::from(line.line_height) + i64::from(line.line_spacing.max(0));
+    let preceding_gap = anchor - previous_end;
+    let next_y = i64::from(next_line.vertical_pos);
+
+    anchor > 0
+        && line.line_height > 0
+        && height > 0
+        && offset >= 0
+        && (0..=line_advance).contains(&preceding_gap)
+        && preceding_gap < height + offset
+        && next_y > anchor
+        && (next_y - (anchor + offset + height)).abs() <= line_advance
+}
+
+fn restricted_cell_picture(control: &Control) -> Option<&crate::model::image::Picture> {
+    let Control::Picture(picture) = control else {
+        return None;
+    };
+    let common = &picture.common;
+    (common.vert_rel_to == VertRelTo::Para
+        && common.vert_align == crate::model::shape::VertAlign::Top
+        && common.flow_with_text
+        && !common.treat_as_char
+        && !common.allow_overlap
+        && signed_hwpunit(common.vertical_offset) < 0
+        && common.height > 0
+        && picture.caption.is_none())
+    .then_some(picture)
+}
+
+fn saved_centered_picture_stack_offset(
+    paragraph: &Paragraph,
+    inner_height: f64,
+    dpi: f64,
+) -> Option<f64> {
+    let [line] = paragraph.line_segs.as_slice() else {
+        return None;
+    };
+    if !paragraph.text.trim().is_empty() || paragraph.controls.len() < 2 || line.line_height <= 0 {
+        return None;
+    }
+    let stack_height_hu = paragraph.controls.iter().try_fold(0_i64, |height, control| {
+        let picture = restricted_cell_picture(control)?;
+        (picture.common.text_wrap == TextWrap::TopAndBottom)
+            .then_some(height + i64::from(picture.common.height))
+    })?;
+    // The only saved line was pushed down by the full stack. The negative
+    // offsets are relative to that displaced line, and don't set the stack order.
+    if stack_height_hu != i64::from(line.vertical_pos) {
+        return None;
+    }
+    let stack_height = hwpunit_to_px(line.vertical_pos, dpi);
+    let line_height = hwpunit_to_px(line.line_height, dpi);
+    (stack_height <= inner_height + 0.5)
+        .then_some((inner_height - stack_height - line_height).max(0.0) / 2.0)
+}
+
+fn saved_centered_picture_pair_offset(
+    paragraph: &Paragraph,
+    inner_width: f64,
+    inner_height: f64,
+    dpi: f64,
+) -> Option<f64> {
+    let [flow_control, side_control] = paragraph.controls.as_slice() else {
+        return None;
+    };
+    let [line] = paragraph.line_segs.as_slice() else {
+        return None;
+    };
+    let flow = &restricted_cell_picture(flow_control)?.common;
+    let side = &restricted_cell_picture(side_control)?.common;
+    let flow_x = i64::from(signed_hwpunit(flow.horizontal_offset));
+    let side_x = i64::from(signed_hwpunit(side.horizontal_offset));
+    let line_spacing = i64::from(line.line_spacing.max(0));
+    let flow_offset = i64::from(signed_hwpunit(flow.vertical_offset));
+    let side_bottom_offset = i64::from(signed_hwpunit(side.vertical_offset)) + i64::from(side.height);
+    let side_right = i32::try_from(side_x + i64::from(side.width)).ok()?;
+    let flow_height = hwpunit_to_px(line.vertical_pos, dpi);
+    // One frame accounts for the entire saved line displacement. The second
+    // sits to its right and its offset is relative to its own lower edge.
+    if !paragraph.text.trim().is_empty()
+        || line.line_height <= 0
+        || flow.text_wrap != TextWrap::TopAndBottom
+        || side.text_wrap != TextWrap::Square
+        || i64::from(line.vertical_pos) != i64::from(flow.height)
+        || side.height > flow.height
+        || flow.horz_rel_to != HorzRelTo::Column
+        || side.horz_rel_to != HorzRelTo::Para
+        || flow.horz_align != HorzAlign::Left
+        || side.horz_align != HorzAlign::Left
+        || flow_x < 0
+        || flow_x + i64::from(flow.width) > side_x
+        || hwpunit_to_px(side_right, dpi) > inner_width + 0.5
+        || flow_height > inner_height + 0.5
+        || flow_offset.abs() > line_spacing
+        || side_bottom_offset.abs() > line_spacing
+    {
+        return None;
+    }
+    Some((inner_height - flow_height - hwpunit_to_px(line.line_height, dpi)).max(0.0) / 2.0)
+}
+
 fn has_initial_tac_shape_host(paragraphs: &[Paragraph]) -> bool {
     paragraphs.first().is_some_and(|para| {
         para.text.trim().is_empty()
@@ -1204,6 +1342,27 @@ impl LayoutEngine {
                 let sr = zone.start_row as usize;
                 let er = (zone.end_row as usize + 1).min(row_count);
                 if sc < col_count && sr < row_count {
+                    // The stored endpoint names the last selected cell's anchor.
+                    // Its merged columns and rows belong to the picture fill.
+                    let (ec, er) = if zone_bs.image_fill.is_some() {
+                        table
+                            .cells
+                            .iter()
+                            .filter(|cell| {
+                                (sc..ec).contains(&usize::from(cell.col))
+                                    && (sr..er).contains(&usize::from(cell.row))
+                            })
+                            .fold((ec, er), |(right, bottom), cell| {
+                                let cell_right = usize::from(cell.col) + usize::from(cell.col_span);
+                                let cell_bottom = usize::from(cell.row) + usize::from(cell.row_span);
+                                (
+                                    right.max(cell_right.min(col_count)),
+                                    bottom.max(cell_bottom.min(row_count)),
+                                )
+                            })
+                    } else {
+                        (ec, er)
+                    };
                     let zone_x = table_x
                         + row_col_x
                             .get(sr)
@@ -2410,11 +2569,18 @@ impl LayoutEngine {
             if let Some(img_content) =
                 crate::renderer::layout::find_bin_data(bin_data_content, img_fill.bin_data_id)
             {
+                // HWPX TOTAL table backgrounds match HWP's fitted image mode.
+                let fill_mode = match img_fill.fill_mode {
+                    crate::model::style::ImageFillMode::Total => {
+                        crate::model::style::ImageFillMode::FitToSize
+                    }
+                    mode => mode,
+                };
                 let img_id = tree.next_id();
                 let img_node = RenderNode::new(
                     img_id,
                     RenderNodeType::Image(ImageNode {
-                        fill_mode: Some(img_fill.fill_mode),
+                        fill_mode: Some(fill_mode),
                         brightness: img_fill.brightness,
                         contrast: img_fill.contrast,
                         effect: img_fill.effect,
@@ -2981,6 +3147,20 @@ impl LayoutEngine {
             };
             let mut tac_img_y = para_y_before_compose;
             let mut rendered_top_and_bottom_non_inline = false;
+            let mut stacked_picture_y = None;
+            let mut side_by_side_picture_y = None;
+            if effective_valign == VerticalAlign::Center && cell.paragraphs.len() == 1 {
+                let content_top = content_cell_y + pad_top;
+                stacked_picture_y = saved_centered_picture_stack_offset(para, inner_height, self.dpi)
+                    .map(|offset| content_top + offset);
+                side_by_side_picture_y = saved_centered_picture_pair_offset(
+                    para,
+                    inner_area.width,
+                    inner_height,
+                    self.dpi,
+                )
+                .map(|offset| content_top + offset);
+            }
 
             for (ctrl_idx, ctrl) in para.controls.iter().enumerate() {
                 match ctrl {
@@ -3137,8 +3317,20 @@ impl LayoutEngine {
                                     .line_segs
                                     .first()
                                     .is_some_and(|seg| seg.vertical_pos > 0);
-                            let anchor_y = if displaced_empty_line_para {
-                                // Square 포함 모든 비인라인 그림 — 원점은 문단 시작.
+                            let picture_fits_after_line = para_y
+                                + hwpunit_to_px(signed_hwpunit(pic.common.vertical_offset), self.dpi)
+                                + pic_h
+                                <= content_cell_y + pad_top + inner_height + 0.5;
+                            let anchor_y = if displaced_empty_line_para
+                                && effective_valign == VerticalAlign::Top
+                                && picture_fits_after_line
+                                && has_saved_cell_picture_flow_anchor(&cell.paragraphs, cp_idx)
+                            {
+                                // 이 줄은 다음 문단까지 그림 높이를 예약한 실제 앵커다.
+                                // 줄 뒤의 흐름 위치를 사용해 앞 문단과 그림이 겹치지 않게 한다.
+                                para_y
+                            } else if displaced_empty_line_para {
+                                // 줄이 그림 아래로 밀렸으면 셀의 시작점을 유지한다.
                                 content_cell_y + pad_top
                             } else if top_and_bottom_para || overlay_para {
                                 para.line_segs
@@ -3200,7 +3392,13 @@ impl LayoutEngine {
                             //   TOP    = content_top + vOffset
                             //   CENTER = content_top + (content_h − pic_h + vOffset)/2
                             //   BOTTOM = content_bottom − pic_h − vOffset
-                            let pic_y = if top_and_bottom_para
+                            let pic_y = if let Some(y) = stacked_picture_y.as_mut() {
+                                let picture_y = *y;
+                                *y += pic_h;
+                                picture_y
+                            } else if let Some(y) = side_by_side_picture_y {
+                                y
+                            } else if top_and_bottom_para
                                 && pic.common.flow_with_text
                                 && !unrestricted_take_place_cell_float
                                 && !detached_from_inline_table_flow
@@ -7063,12 +7261,28 @@ impl LayoutEngine {
         };
         let first_next = &units[first_end];
         let first_tail = tail(first_end)?;
-        if first_next.vis_start == 0
-            || units[first_end - 1].para_idx != first_next.para_idx
-            || saved_line(first_next, first_next.vis_start)?.vertical_pos != 0
+        let first_line_bottom = i64::from(first_tail.vertical_pos) + i64::from(first_tail.line_height);
+        let declared_height = i64::from(table.common.height);
+        let same_paragraph = units[first_end - 1].para_idx == first_next.para_idx;
+        let internal_line_cut =
+            first_next.vis_start != 0 && same_paragraph && first_line_bottom == declared_height;
+        // A paragraph-boundary cut in the first fragment includes both cell pads.
+        // When it exactly explains the saved table height, preserve the new page
+        // even if its first line would fit in the remaining space here.
+        let padded_paragraph_cut = start == 0
+            && first_next.vis_start == 0
+            && !same_paragraph
+            && table.common.flow_with_text
+            && !table.common.allow_overlap
+            && table.common.vertical_offset == 0
+            && {
+                let (_, _, top, bottom) = self.resolve_cell_padding(cell, table);
+                let pads = crate::renderer::px_to_hwpunit(top + bottom, self.dpi);
+                pads > 0 && first_line_bottom + i64::from(pads) == declared_height
+            };
+        if saved_line(first_next, first_next.vis_start)?.vertical_pos != 0
             || first_tail.vertical_pos <= 0
-            || i64::from(first_tail.vertical_pos) + i64::from(first_tail.line_height)
-                != i64::from(table.common.height)
+            || !(internal_line_cut || padded_paragraph_cut)
         {
             return None;
         }
@@ -9186,7 +9400,7 @@ impl LayoutEngine {
 
 #[cfg(test)]
 mod row_cut_tests {
-    use super::LayoutEngine;
+    use super::{has_saved_cell_picture_flow_anchor, LayoutEngine};
     use crate::model::control::Control;
     use crate::model::image::Picture;
     use crate::model::paragraph::{LineSeg, Paragraph};
@@ -9303,6 +9517,27 @@ mod row_cut_tests {
         para.text.clear();
         para.char_count = 0;
         para
+    }
+
+    #[test]
+    fn stored_cell_picture_anchor_requires_adjacent_flow() {
+        let mut picture = empty_anchor_non_inline_picture_para(9_800);
+        let Control::Picture(pic) = &mut picture.controls[0] else {
+            unreachable!();
+        };
+        pic.common.height = 15_070;
+        pic.common.vertical_offset = 958;
+        pic.common.allow_overlap = false;
+        let mut paragraphs = vec![
+            visible_text_para(1, 7_900),
+            picture,
+            empty_overlay_para(1, 25_328),
+        ];
+        assert!(has_saved_cell_picture_flow_anchor(&paragraphs, 1));
+        assert!(!has_saved_cell_picture_flow_anchor(&paragraphs[1..], 0));
+
+        paragraphs[2].line_segs[0].vertical_pos = 1_200;
+        assert!(!has_saved_cell_picture_flow_anchor(&paragraphs, 1));
     }
 
     #[test]

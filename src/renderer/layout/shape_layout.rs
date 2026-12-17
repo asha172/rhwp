@@ -1899,11 +1899,22 @@ impl LayoutEngine {
                 let bin_data_id = pic.image_attr.bin_data_id;
                 let image_data =
                     find_bin_data(bin_data_content, bin_data_id).map(|c| c.data.load());
+                let crop = pic.crop;
+                let original_width = pic.shape_attr.original_width;
+                let original_height = pic.shape_attr.original_height;
                 let img_id = tree.next_id();
                 let img_node = RenderNode::new(
                     img_id,
                     RenderNodeType::Image(ImageNode {
                         transform,
+                        crop: (crop.right > crop.left && crop.bottom > crop.top).then_some((
+                            crop.left,
+                            crop.top,
+                            crop.right,
+                            crop.bottom,
+                        )),
+                        original_size_hu: (original_width > 0 && original_height > 0)
+                            .then_some((original_width, original_height)),
                         effect: pic.image_attr.effect,
                         brightness: pic.image_attr.brightness,
                         contrast: pic.image_attr.contrast,
@@ -3678,6 +3689,67 @@ mod tests {
             tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn grouped_picture_retains_crop_and_affine_bounds() {
+        use crate::model::image::{CropInfo, Picture};
+        use crate::model::shape::{GroupShape, ShapeComponentAttr, ShapeObject};
+
+        let picture = Picture {
+            shape_attr: ShapeComponentAttr {
+                group_level: 1,
+                original_width: 7500,
+                original_height: 9000,
+                render_sx: 0.3,
+                render_sy: 1.0,
+                ..Default::default()
+            },
+            crop: CropInfo {
+                right: 2250,
+                bottom: 9000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let group = ShapeObject::Group(GroupShape {
+            children: vec![ShapeObject::Picture(Box::new(picture))],
+            ..Default::default()
+        });
+        let engine = LayoutEngine::new(96.0);
+        let mut tree = PageRenderTree::new(0, 600.0, 800.0);
+        let mut parent = RenderNode::new(
+            tree.next_id(),
+            RenderNodeType::Column(0),
+            BoundingBox::new(0.0, 0.0, 600.0, 800.0),
+        );
+        engine.layout_shape_object(
+            &mut tree,
+            &mut parent,
+            &group,
+            40.0,
+            80.0,
+            100.0,
+            120.0,
+            0,
+            0,
+            0,
+            &ResolvedStyleSet::default(),
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            false,
+        );
+
+        let node = &parent.children[0].children[0];
+        let RenderNodeType::Image(image) = &node.node_type else {
+            panic!("expected the grouped picture");
+        };
+        assert_eq!(image.crop, Some((0, 0, 2250, 9000)));
+        assert_eq!(image.original_size_hu, Some((7500, 9000)));
+        assert_eq!((node.bbox.x, node.bbox.y), (40.0, 80.0));
+        assert!((node.bbox.width - 30.0).abs() < 1e-9);
     }
 
     #[test]

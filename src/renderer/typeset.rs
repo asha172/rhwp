@@ -1707,6 +1707,45 @@ pub(super) fn saved_topbottom_picture_height_at_page_start(
     Some(height)
 }
 
+/// Find the line below a carried picture. The saved anchor can be followed by
+/// empty lines that continue regularly to the bottom of the old page.
+pub(super) fn saved_topbottom_picture_page_start(
+    para: &Paragraph,
+    following: &[Paragraph],
+    body_height: i32,
+) -> Option<(usize, i32)> {
+    let [Control::Picture(_)] = para.controls.as_slice() else {
+        return None;
+    };
+    let [anchor] = para.line_segs.as_slice() else {
+        return None;
+    };
+    let advance = anchor.line_height.checked_add(anchor.line_spacing)?;
+    let mut expected = anchor.vertical_pos.checked_add(advance)?;
+    for (offset, next) in following.iter().enumerate() {
+        if let Some(height) = saved_topbottom_picture_height_at_page_start(para, next, body_height) {
+            return Some((offset, height));
+        }
+        let [line] = next.line_segs.as_slice() else {
+            return None;
+        };
+        if !next.controls.is_empty()
+            || !next.text.is_empty()
+            || next.para_shape_id != para.para_shape_id
+            || next.column_type != ColumnBreakType::None
+            || advance <= 0
+            || line.vertical_pos != expected
+            || line.line_height != anchor.line_height
+            || line.line_spacing != anchor.line_spacing
+            || expected.checked_add(line.line_height)? > body_height
+        {
+            return None;
+        }
+        expected = expected.checked_add(advance)?;
+    }
+    None
+}
+
 fn paragraph_saved_vpos_reset_starts_new_page_after(
     current_para: &Paragraph,
     next_para: &Paragraph,
@@ -3260,6 +3299,7 @@ impl TypesetEngine {
             .find(|(_, p)| !(p.text.is_empty() && p.controls.is_empty()))
             .map(|(i, _)| i);
 
+        let mut carried_picture: Option<(usize, usize, f64)> = None;
         for (para_idx, para) in paragraphs.iter().enumerate() {
             if word_table_body {
                 st.ensure_page();
@@ -3470,17 +3510,33 @@ impl TypesetEngine {
                 st.force_new_page();
             }
 
-            if st.col_count <= 1 && !st.current_items.is_empty() {
+            if let Some((target, anchor, height)) = carried_picture {
+                if target == para_idx {
+                    if !st.current_items.is_empty() {
+                        st.force_new_page();
+                    }
+                    st.current_items.push(PageItem::Shape {
+                        para_index: anchor,
+                        control_index: 0,
+                    });
+                    st.current_height = height;
+                    carried_picture = None;
+                }
+            }
+
+            if st.col_count <= 1 && !st.current_items.is_empty() && carried_picture.is_none() {
                 let body_height =
                     crate::renderer::px_to_hwpunit(st.layout.body_area.height, self.dpi);
-                let next = paragraphs.get(para_idx + 1);
-                let at_page_start = next
-                    .and_then(|next| {
-                        saved_topbottom_picture_height_at_page_start(para, next, body_height)
-                    })
-                    .map(|height| hwpunit_to_px(height, self.dpi))
-                    .filter(|height| st.current_height + height > st.available_height() + 0.5);
-                let deferred_height = at_page_start.or_else(|| {
+                let following = &paragraphs[para_idx + 1..];
+                let next = following.first();
+                let at_page_start = saved_topbottom_picture_page_start(para, following, body_height)
+                    .map(|(offset, height)| (offset, hwpunit_to_px(height, self.dpi)))
+                    .filter(|&(_, height)| st.current_height + height > st.available_height() + 0.5);
+                if let Some((offset, height)) = at_page_start.filter(|&(offset, _)| offset > 0) {
+                    carried_picture = Some((para_idx + 1 + offset, para_idx, height));
+                    continue;
+                }
+                let deferred_height = at_page_start.map(|(_, height)| height).or_else(|| {
                     if st.col_count != 1 || st.current_zone_y_offset != 0.0 {
                         return None;
                     }
@@ -18136,6 +18192,43 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn saved_picture_page_start_skips_only_regular_empty_anchor_lines() {
+        use crate::model::image::Picture;
+        use crate::model::shape::{CommonObjAttr, TextWrap, VertAlign, VertRelTo};
+
+        let paragraph_at = |vertical_pos| Paragraph {
+            line_segs: vec![LineSeg {
+                vertical_pos,
+                line_height: 1_200,
+                line_spacing: 492,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut anchor = paragraph_at(53_979);
+        anchor.controls.push(Control::Picture(Box::new(Picture {
+            common: CommonObjAttr {
+                height: 23_554,
+                vertical_offset: 1_490,
+                flow_with_text: true,
+                allow_overlap: false,
+                vert_rel_to: VertRelTo::Para,
+                vert_align: VertAlign::Top,
+                text_wrap: TextWrap::TopAndBottom,
+                ..Default::default()
+            },
+            ..Default::default()
+        })));
+        let mut following = [paragraph_at(55_671), paragraph_at(57_363), paragraph_at(23_554)];
+        assert_eq!(
+            saved_topbottom_picture_page_start(&anchor, &following, 78_520),
+            Some((2, 23_554)),
+        );
+        following[1].text = "본문".into();
+        assert_eq!(saved_topbottom_picture_page_start(&anchor, &following, 78_520), None);
     }
 
     #[test]

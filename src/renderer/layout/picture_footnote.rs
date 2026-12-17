@@ -236,6 +236,7 @@ impl LayoutEngine {
                 opacity: picture.image_attr.opacity(),
                 text_wrap: Some(picture.common.text_wrap),
                 transform: extract_shape_transform(&picture.shape_attr),
+                bbox_before_rotation: uses_rotated_frame,
                 external_path: picture.image_attr.external_path.clone(),
                 header_footer_ref: header_footer_ref.clone(),
                 cell_index: cei,

@@ -2832,6 +2832,22 @@ impl LayoutEngine {
             }
             let runs_all_whitespace = comp_line.runs.iter().all(|r| r.text.trim().is_empty());
             let mut line_tac_offsets_for_width = line_tac_offsets.clone();
+            // A picture after the last space is still part of this centered line.
+            // The strict text range excludes that trailing anchor from width estimation.
+            let align_standalone_picture = cell_ctx.is_none()
+                && runs_all_whitespace
+                && matches!(alignment, Alignment::Center | Alignment::Right)
+                && composed.lines.len() == 1
+                && tac_offsets_px.len() == 1
+                && para.is_some_and(|p| {
+                    matches!(p.controls.get(tac_offsets_px[0].2), Some(Control::Picture(pic)) if pic.common.treat_as_char)
+                });
+            if align_standalone_picture
+                && line_tac_offsets.is_empty()
+                && tac_offsets_px[0].0 == composed_line_char_end(composed, line_idx)
+            {
+                line_tac_offsets_for_width.push(tac_offsets_px[0]);
+            }
             if cell_ctx.is_some()
                 && alignment == Alignment::Right
                 && runs_all_whitespace
@@ -3377,6 +3393,7 @@ impl LayoutEngine {
             // Distribute/Center 의 잔여 폭 중앙 오프셋을 적용하면 한컴과 달리 수식 블록이
             // 열 안쪽으로 밀린다. 표 셀 안 수식은 기존처럼 셀 정렬을 따른다.
             let non_cell_tac_only_line = cell_ctx.is_none()
+                && !align_standalone_picture
                 && !line_tac_offsets_for_width.is_empty()
                 && line_plain_text.trim().is_empty();
 

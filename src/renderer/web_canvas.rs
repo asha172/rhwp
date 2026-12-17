@@ -850,7 +850,7 @@ impl WebCanvasRenderer {
     }
 
     fn render_image(&mut self, bbox: &BoundingBox, img: &ImageNode, restore_transform: bool) {
-        let eff_bbox = img.transform.effective_image_bbox(bbox);
+        let eff_bbox = img.effective_bbox(bbox);
         self.open_shape_transform(&img.transform, &eff_bbox);
         if img.data.is_none() && img.external_path.is_some() {
             self.ctx.set_fill_style_str("#f0f0f0");

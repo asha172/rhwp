@@ -1056,6 +1056,9 @@ pub struct ImageNode {
     pub original_size: Option<(f64, f64)>,
     /// 변환 (회전/대칭)
     pub transform: ShapeTransform,
+    /// Bbox is already in the picture's coordinate space before rotation.
+    #[serde(skip)]
+    pub bbox_before_rotation: bool,
     /// 그림 자르기: "자르기 한 후 사각형" 원본 좌표 (left, top, right, bottom)
     /// 렌더러에서 이미지 원본 px 크기와 비교하여 source rect 계산
     /// None이면 전체 이미지 표시
@@ -1128,6 +1131,14 @@ pub enum HeaderFooterKind {
 }
 
 impl ImageNode {
+    pub(crate) fn effective_bbox(&self, bbox: &BoundingBox) -> BoundingBox {
+        if self.bbox_before_rotation {
+            *bbox
+        } else {
+            self.transform.effective_image_bbox(bbox)
+        }
+    }
+
     /// 워터마크 효과 적용 여부 (Issue #1156).
     /// 밝기·대비가 둘 다 0 이 아닌 경우 워터마크 (한쪽이라도 0 이면 아님, effect 무관).
     /// HWP/HWPX 에 워터마크 비트는 없으며 한컴은 해제 시 밝기·대비를 0/0 으로 되돌린다.
@@ -1149,6 +1160,7 @@ impl ImageNode {
             fill_mode: None,
             original_size: None,
             transform: ShapeTransform::default(),
+            bbox_before_rotation: false,
             crop: None,
             original_size_hu: None,
             effect: ImageEffect::RealPic,

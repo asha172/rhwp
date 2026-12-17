@@ -8328,23 +8328,27 @@ impl LayoutEngine {
                             };
                             // A deferred saved anchor starts with a standalone
                             // picture, so the old paragraph offset is not applied.
-                            let deferred_blank = paragraphs.get(para_index + 1).filter(|next| {
-                                control_index == 0
-                                    && (pic_y - col_area.y).abs() < 0.5
-                                    && page_content.column_contents.len() == 1
-                                    && matches!(
-                                        page_content.column_contents[0].items.first(),
-                                        Some(PageItem::Shape {
-                                            para_index: first_para,
-                                            control_index: 0,
-                                        }) if *first_para == para_index
-                                    )
-                                    && super::typeset::saved_topbottom_picture_height_at_page_start(
-                                        para,
-                                        next,
-                                        px_to_hwpunit(layout.body_area.height, self.dpi),
-                                    ).is_some()
-                            });
+                            let deferred_blank = if control_index == 0
+                                && (pic_y - col_area.y).abs() < 0.5
+                                && page_content.column_contents.len() == 1
+                                && matches!(
+                                    page_content.column_contents[0].items.first(),
+                                    Some(PageItem::Shape {
+                                        para_index: first_para,
+                                        control_index: 0,
+                                    }) if *first_para == para_index
+                                )
+                            {
+                                let following = &paragraphs[para_index + 1..];
+                                super::typeset::saved_topbottom_picture_page_start(
+                                    para,
+                                    following,
+                                    px_to_hwpunit(layout.body_area.height, self.dpi),
+                                )
+                                .map(|(offset, _)| &following[offset])
+                            } else {
+                                None
+                            };
                             let pic_y = if deferred_blank.is_some() {
                                 col_area.y - hwpunit_to_px(pic.common.vertical_offset as i32, self.dpi)
                             } else {
@@ -8360,8 +8364,8 @@ impl LayoutEngine {
                             // [Task #1079] 파일 vpos 가 이미 그림 공간을 반영(그림 para 줄 앞
                             // gap ≥ 그림 높이)하면 그림 높이 추가 진행 생략(typeset pushdown
                             // 게이트와 동일 조건). #409 계열(gap 작음)은 현행 유지.
-                            let vpos_accounts_for_height = para_index > 0 && {
-                                const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
+                            const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
+                            let saved_vpos_accounts_for_height = para_index > 0 && {
                                 let obj_h = hwpunit_to_px(pic.common.height as i32, self.dpi);
                                 let v_cur = paragraphs[para_index]
                                     .line_segs
@@ -8378,6 +8382,38 @@ impl LayoutEngine {
                                     }
                                     _ => false,
                                 }
+                            };
+                            let restricted_top_bottom = pic.common.flow_with_text
+                                && !pic.common.allow_overlap
+                                && pic.common.vert_rel_to == VertRelTo::Para
+                                && pic.common.vert_align == VertAlign::Top
+                                && pic.common.text_wrap == TextWrap::TopAndBottom;
+                            let vpos_accounts_for_height = if saved_vpos_accounts_for_height
+                                && restricted_top_bottom
+                            {
+                                // The saved gap may be absent from the rendered column.
+                                // Reserve the frame here if backtracking would clip it.
+                                let (_, frame_h) = picture_flow_frame_size_hu(pic);
+                                let vertical_caption_h = pic
+                                    .caption
+                                    .as_ref()
+                                    .filter(|c| {
+                                        matches!(
+                                            c.direction,
+                                            CaptionDirection::Top | CaptionDirection::Bottom
+                                        )
+                                    })
+                                    .map_or(0.0, |c| {
+                                        self.calculate_caption_height(&pic.caption, styles)
+                                            + hwpunit_to_px(c.spacing as i32, self.dpi)
+                                    });
+                                let frame_top = pic_y
+                                    + hwpunit_to_px(pic.common.vertical_offset as i32, self.dpi)
+                                    - hwpunit_to_px(frame_h, self.dpi)
+                                    - vertical_caption_h;
+                                frame_top >= col_area.y - PUSHDOWN_GAP_TOL_PX
+                            } else {
+                                saved_vpos_accounts_for_height
                             };
                             result_y = self.layout_body_picture(
                                 tree,
@@ -8497,13 +8533,12 @@ impl LayoutEngine {
                             // 증거 없음·앞-gap 형(#1079)·쪽 경계 걸침·pr-149 형(저장
                             // gap 이 그림+한 줄을 이미 포함)은 비초과/조건 불성립으로
                             // 종전과 동일.
-                            if matches!(
-                                pic.common.text_wrap,
-                                crate::model::shape::TextWrap::TopAndBottom
-                            ) && matches!(
-                                pic.common.vert_rel_to,
-                                crate::model::shape::VertRelTo::Para
-                            ) {
+                            let restored_saved_gap =
+                                saved_vpos_accounts_for_height && !vpos_accounts_for_height;
+                            if deferred_blank.is_none()
+                                && pic.common.text_wrap == TextWrap::TopAndBottom
+                                && pic.common.vert_rel_to == VertRelTo::Para
+                            {
                                 if let Some((host_extent_px, gap_px)) =
                                     stored_pushdown_object_gap_px(
                                         para,
@@ -8511,10 +8546,18 @@ impl LayoutEngine {
                                         self.dpi,
                                     )
                                 {
-                                    const PUSHDOWN_GAP_TOL_PX: f64 = 8.0;
-                                    let stored_total_y = para_base_y + host_extent_px + gap_px;
-                                    if result_y > stored_total_y + PUSHDOWN_GAP_TOL_PX {
-                                        result_y = stored_total_y;
+                                    let stored_advance = host_extent_px + gap_px;
+                                    if restored_saved_gap {
+                                        // Saved vpos starts after a captioned frame. Preserve the
+                                        // host line's advance after reserving the frame itself.
+                                        if pic.caption.is_some() {
+                                            result_y += stored_advance.min(host_extent_px);
+                                        }
+                                    } else {
+                                        let stored_total_y = para_base_y + stored_advance;
+                                        if result_y > stored_total_y + PUSHDOWN_GAP_TOL_PX {
+                                            result_y = stored_total_y;
+                                        }
                                     }
                                 }
                             }

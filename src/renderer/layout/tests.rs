@@ -2002,6 +2002,40 @@ fn master_page_paper_relative_picture_uses_page_origin() {
     assert!((bbox.y - hwpunit_to_px(2_250, DEFAULT_DPI)).abs() < 0.01);
 }
 
+#[test]
+fn master_page_rotated_picture_replays_its_pre_rotation_size() {
+    let tree = render_tree_with_master_page_control(Control::Picture(Box::new(
+        crate::model::image::Picture {
+            common: CommonObjAttr {
+                width: 7_500,
+                height: 3_750,
+                horizontal_offset: 1_500,
+                vertical_offset: 2_250,
+                horz_rel_to: HorzRelTo::Paper,
+                vert_rel_to: VertRelTo::Paper,
+                text_wrap: TextWrap::BehindText,
+                ..Default::default()
+            },
+            shape_attr: crate::model::shape::ShapeComponentAttr {
+                current_width: 3_750,
+                current_height: 7_500,
+                rotation_angle: 90,
+                ..Default::default()
+            },
+            image_attr: crate::model::image::ImageAttr {
+                external_path: Some("test.png".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )));
+    let mut renderer = crate::renderer::svg::SvgRenderer::new();
+    renderer.render_tree(&tree);
+    let svg = renderer.output();
+    assert!(svg.contains("rotate(90,70,55)"), "{svg}");
+    assert!(svg.contains(r#"<rect x="45" y="5" width="50" height="100""#), "{svg}");
+}
+
 fn first_header_child_bbox<F>(tree: &PageRenderTree, predicate: F) -> BoundingBox
 where
     F: Fn(&RenderNodeType) -> bool + Copy,
